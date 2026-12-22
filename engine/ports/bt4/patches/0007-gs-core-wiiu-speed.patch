@@ -1,0 +1,68 @@
+diff --git a/port/src/gs/gs_core.c b/port/src/gs/gs_core.c
+index 30eb36a..6f773ec 100644
+--- a/port/src/gs/gs_core.c
++++ b/port/src/gs/gs_core.c
+@@ -789,6 +789,16 @@ static void transfer_begin(void) {
+ }
+ 
+ static uint64_t now_ns(void); /* (below) */
++/* WiiU-PORT-LAB: the two timings BT3_DRAW_LOG reports (gDrawXferNs, gDrawVuNs) are taken only when it is set. They read
++   the clock twice per picture transfer and per vertex program call; on the Wii U clock_gettime goes through the OS
++   with 64-bit divisions and was 5 % of the game thread (BT4_PROF). */
++static int draw_timed(void) {
++    static int on = -1;
++    if (on < 0) {
++        on = getenv("BT3_DRAW_LOG") != NULL;
++    }
++    return on;
++}
+ 
+ static void transfer_data(const uint8_t *p, uint32_t bytes) {
+     uint32_t dbp = (gs.bitbltbuf >> 32) & 0x3FFF, dbw = (gs.bitbltbuf >> 48) & 0x3F, dpsm = (gs.bitbltbuf >> 56) & 0x3F;
+@@ -839,7 +849,16 @@ static void transfer_data(const uint8_t *p, uint32_t bytes) {
+             } else if (dpsm == 0x00) {
+                 const uint16_t *in = sIn32[y & 31];
+                 uint32_t base = (dbp + (y >> 5) * 32 * bw) << 6;
+-                for (j = 0; j < run; j++, x++) {
++                /* WiiU-PORT-LAB: two pixels at a time. Pixels x and x + 1 (x even) are in the same column pair of a
++                   block (kCol32: 0 1 | 4 5 | ...), so their words are adjacent: one 8-byte copy. The hottest loop of
++                   the game thread on the Wii U (about a fifth of it, BT4_PROF); the same writes as before. */
++                for (j = 0; j < run && (x & 1); j++, x++) {
++                    memcpy(&sVram[(base + ((x >> 6) << 11) + in[x & 63]) & 0xFFFFF], &p[(i + j) * 4], 4);
++                }
++                for (; j + 1 < run; j += 2, x += 2) {
++                    memcpy(&sVram[(base + ((x >> 6) << 11) + in[x & 63]) & 0xFFFFF], &p[(i + j) * 4], 8);
++                }
++                for (; j < run; j++, x++) {
+                     memcpy(&sVram[(base + ((x >> 6) << 11) + in[x & 63]) & 0xFFFFF], &p[(i + j) * 4], 4);
+                 }
+             } else {
+@@ -999,10 +1018,12 @@ void Gs_Gif(const uint8_t *p, uint32_t qwc) {
+         } else { /* IMAGE */
+             uint32_t n = loops < qwc ? loops : qwc;
+             extern uint64_t gDrawXferNs; /* (BT3_DRAW_LOG: the time writing pictures into GS memory) */
+-            uint64_t t0 = now_ns();
++            uint64_t t0 = draw_timed() ? now_ns() : 0;
+             sStat[6] += n;
+             transfer_data((const uint8_t *)q, n * 16);
+-            gDrawXferNs += now_ns() - t0;
++            if (t0 != 0) {
++                gDrawXferNs += now_ns() - t0;
++            }
+             q += 2 * n;
+             qwc -= n;
+             loops -= n;
+@@ -1085,9 +1106,11 @@ static void vif(const uint32_t *w, uint32_t count) {
+         case 0x05: GsVu1_SetMode(imm); break;
+         case 0x14: case 0x15: case 0x17: { /* (BT3_DRAW_LOG: the time in vertex programs, their draws in it) */
+             extern uint64_t gDrawVuNs;
+-            uint64_t t0 = now_ns();
++            uint64_t t0 = draw_timed() ? now_ns() : 0;
+             GsVu1_Call(cmd == 0x17 ? -1 : (int)imm);
+-            gDrawVuNs += now_ns() - t0;
++            if (t0 != 0) {
++                gDrawVuNs += now_ns() - t0;
++            }
+             break;
+         }
+         case 0x20: need = 1; break;

@@ -1,0 +1,65 @@
+WiiU-PORT-LAB: Wii U: a Vu0Uniform fills one GPU uniform slot, so the frame's array is what the GPU reads (no copy at the frame's end); copied and compared without the padding
+
+--- a/port/src/gs/gs_draw.h
++++ b/port/src/gs/gs_draw.h
+@@ -6,6 +6,7 @@
+ #ifndef GS_DRAW_H
+ #define GS_DRAW_H
+ #include <stdint.h>
++#include <stddef.h>
+ 
+ /* The internal resolution multiplier: BT3_SCALE=1..8 (default 2). Every render target is GS_W x GS_H GS
+    pixels at SCALE times the PS2's resolution, about 9 MB of video memory each at 1x, 36 MB at 2x, 144 MB at
+@@ -46,7 +47,14 @@
+     float boneA[16], boneB[16], pivotA[4], pivotB[4], screen[16], light[4], color0[4], color1[4], misc[4];
+     float light2[4]; /* program 1: the y components of 10..13 (the second texture coordinate of its layer 1) */
+     float target[4]; /* x: GS pixels per texel of the target (SCALE for a work buffer at the PS2's resolution, target_lowres; 0 = 1) */
++#if defined(__PPC__)
++    /* WiiU-PORT-LAB: one GPU uniform slot (wiiu/gx2_rt.h GX2RT_U_STRIDE, 512 bytes) each, so that the frame's array is
++       the buffer the GPU reads (wiiu/gs_gx2.c zero copy); zeroed with the rest (the memset before each is filled) */
++    float wiiuPad[48];
++#endif
+ } Vu0Uniform;
++/* the bytes of a Vu0Uniform that carry something (without the Wii U's padding): what is copied and compared */
++#define VU0_UNIFORM_BYTES (offsetof(Vu0Uniform, target) + sizeof(((Vu0Uniform *)0)->target))
+ 
+ /* The shared side of a render target: everything that is GS state (which frame-buffer address it is,
+    whether it holds a picture, when it was last used). The colour / aux / depth attachments are the back
+--- a/port/src/gs/gs_draw.c
++++ b/port/src/gs/gs_draw.c
+@@ -167,7 +167,7 @@
+ static void uni_push(const Vu0Uniform *u) {
+     extern void Port_CopyFresh(void *dst, const void *src, uint32_t n) __attribute__((weak));
+     if (Port_CopyFresh != NULL) {
+-        Port_CopyFresh(&gsVuUni[gsVuUniCount++], u, sizeof(*u));
++        Port_CopyFresh(&gsVuUni[gsVuUniCount++], u, VU0_UNIFORM_BYTES); /* (the Wii U's padding left alone) */
+     } else {
+         gsVuUni[gsVuUniCount++] = *u;
+     }
+@@ -2906,7 +2906,7 @@
+     gsTargets[d.target].gen = gGsPageGen[gsTargets[d.target].fbp & 511];
+     u.target[0] = lowres_now(d.target) ? (float)SCALE : 1.0f; /* (a work buffer at the PS2's resolution: target_lowres) */
+     last = gsDrawCount ? &gsDraws[gsDrawCount - 1] : NULL;
+-    if (last != NULL && same_state(last, &d) && memcmp(&gsVuUni[last->uniform], &u, sizeof(u)) == 0) {
++    if (last != NULL && same_state(last, &d) && memcmp(&gsVuUni[last->uniform], &u, VU0_UNIFORM_BYTES) == 0) {
+         last->count += d.count;
+         return;
+     }
+@@ -2972,7 +2972,7 @@
+     gsTargets[d.target].gen = gGsPageGen[gsTargets[d.target].fbp & 511];
+     u.target[0] = lowres_now(d.target) ? (float)SCALE : 1.0f; /* (a work buffer at the PS2's resolution: target_lowres) */
+     last = gsDrawCount ? &gsDraws[gsDrawCount - 1] : NULL;
+-    if (last != NULL && same_state(last, &d) && memcmp(&gsVuUni[last->uniform], &u, sizeof(u)) == 0) {
++    if (last != NULL && same_state(last, &d) && memcmp(&gsVuUni[last->uniform], &u, VU0_UNIFORM_BYTES) == 0) {
+         last->count += d.count;
+         return;
+     }
+@@ -3072,7 +3072,7 @@
+     gsTargets[d.target].gen = gGsPageGen[gsTargets[d.target].fbp & 511];
+     u.target[0] = lowres_now(d.target) ? (float)SCALE : 1.0f; /* (a work buffer at the PS2's resolution: target_lowres) */
+     last = gsDrawCount ? &gsDraws[gsDrawCount - 1] : NULL;
+-    if (last != NULL && same_state(last, &d) && memcmp(&gsVuUni[last->uniform], &u, sizeof(u)) == 0) {
++    if (last != NULL && same_state(last, &d) && memcmp(&gsVuUni[last->uniform], &u, VU0_UNIFORM_BYTES) == 0) {
+         last->count += d.count;
+         return;
+     }

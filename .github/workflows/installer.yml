@@ -1,0 +1,13 @@
+name: installer
+on: [push, pull_request, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: pip install ziglang==0.13.0
+      - run: installer/build.sh && installer/build.sh windows
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bt4ov-installer
+          path: installer/build/bt4ov-installer*

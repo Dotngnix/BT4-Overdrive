@@ -1,0 +1,63 @@
+WiiU-PORT-LAB: bt4 wiiu: draw_state's memo kept across writes to other pages than its texture's
+BT4_DS_PAGES (on unless =0). BT4_DS_MEMO=2: 3.7 M reuses checked, 0 differed. Neutral in the heavy demo (24.39 / 24.39).
+
+--- a/port/src/gs/gs_draw.c
++++ b/port/src/gs/gs_draw.c
+@@ -2351,7 +2351,7 @@
+ typedef struct DsMemo {
+     int valid, ctx, topo, vu, toon, glow, whole;
+     unsigned frame, fx;
+-    uint32_t vramGen;
++    uint32_t vramGen, texSum;
+     uint64_t r[11];
+     GsDraw d;
+     float us, vs;
+@@ -2376,6 +2376,30 @@
+     gRsDsFull++;
+     return ok;
+ }
++/* WiiU-PORT-LAB: BT4_DS_PAGES (on unless =0). The memo's answer depends on GS memory only through the texture (and
++   its palette) texture_get finds for it: kept across writes to other pages (the game uploads textures between its
++   models' draws, and every upload made each next draw work its state out again). The sum of the generations of
++   the pages texture_get keys the texture on. */
++static uint32_t ds_tex_sum(uint64_t t0) {
++    uint32_t tbp = t0 & 0x3FFF, tbw = (t0 >> 14) & 0x3F, psm = (t0 >> 20) & 0x3F, th = 1u << ((t0 >> 30) & 15);
++    uint32_t cbp = (t0 >> 37) & 0x3FFF, bits = (uint32_t)Gs_PsmBits(psm), pages, i, sum = 0;
++    pages = ((tbw ? tbw : 1) * 64 * th * (bits == 24 ? 32 : bits) / 8 + 8191) / 8192;
++    for (i = 0; i <= pages; i++) {
++        sum += gGsPageGen[(tbp / 32 + i) & 511] * (i * 2 + 1);
++    }
++    if (bits <= 8) {
++        sum += gGsPageGen[(cbp / 32) & 511] * 3u + gGsPageGen[(cbp / 32 + 1) & 511] * 5u;
++    }
++    return sum;
++}
++static int ds_pages_on(void) {
++    static int on = -1;
++    if (on < 0) {
++        on = getenv("BT4_DS_PAGES") == NULL || atoi(getenv("BT4_DS_PAGES")) != 0;
++    }
++    return on;
++}
++
+ static int draw_state(int ctx, int topo, int sprite, int vu, GsDraw *d, float *us, float *vs) {
+     static int mode = -1;
+     gRsDsCalls++;
+@@ -2397,7 +2421,8 @@
+         diff |= m->r[i] ^ r[i];
+     }
+     if (m->valid && diff == 0 && m->ctx == ctx && m->topo == topo && m->vu == vu && m->toon == sToonWanted &&
+-        m->glow == sInGlowChain && m->frame == gGsFrame && m->vramGen == gGsVramGen &&
++        m->glow == sInGlowChain && m->frame == gGsFrame &&
++        (m->vramGen == gGsVramGen || (ds_pages_on() && m->texSum == ds_tex_sum(r[1]) && (m->vramGen = gGsVramGen, 1))) &&
+         m->fx == (gsFxOff ^ (unsigned)gsSharpBlur << 31)) {
+         if (mode == 2) {
+             static unsigned hits, bad;
+@@ -2432,6 +2457,7 @@
+         m->glow = sInGlowChain;
+         m->frame = gGsFrame;
+         m->vramGen = gGsVramGen;
++        m->texSum = ds_tex_sum(r[1]);
+         m->fx = gsFxOff ^ (unsigned)gsSharpBlur << 31;
+         memcpy(m->r, r, sizeof(r));
+         m->d = *d;

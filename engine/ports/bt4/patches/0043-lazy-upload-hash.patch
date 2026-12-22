@@ -1,0 +1,466 @@
+WiiU-PORT-LAB: Deferred uploads hashed when a texture lookup needs their key or at the end of the list; render stats split the vertex program stage by program
+
+--- a/port/src/gs/gs_core.c
++++ b/port/src/gs/gs_core.c
+@@ -79,7 +79,10 @@
+ typedef struct GsMasks { uint32_t mask[GS_PEND_PAGES], whole[GS_PEND_PAGES], live[GS_PEND_PAGES]; } GsMasks;
+ /* (blocks: written; written whole; written and not yet written whole by a later pending upload. Apart from the
+    records, which move down the list as earlier ones go: ~1.5 KB each, that move was 4 % of the console's frame) */
+-typedef struct GsPend { uint32_t dbp, dbw, dpsm, tx, ty, tw, th, first, last, id, serial; GsBlob *blob; GsMasks *m; } GsPend;
++typedef struct GsPend { uint32_t dbp, dbw, dpsm, tx, ty, tw, th, first, last, id, serial, born, bytes; GsBlob *blob; GsMasks *m; const uint8_t *src; uint64_t h; } GsPend;
++/* (BT4_RENDER_STATS: bytes of deferred uploads in drawn / undrawn lists, and of them dropped whole within the same list) */
++static uint32_t sListNo;
++static uint64_t sHashB[2], sHashDropB[2];
+ #define GS_PEND_MAX 256
+ #define GS_BLOBS 4096
+ static GsPend sPend[GS_PEND_MAX];
+@@ -94,6 +97,9 @@
+     return sMaskFree[--sMaskFreeN];
+ }
+ static int sPendN;
++static int sLazyN;     /* records whose data is not hashed yet (blob NULL; pend_resolve) */
++static int sListWalk; /* inside a list's walk: its data stays put until chain_end */
++static void pend_resolve_page(uint32_t page);
+ static uint16_t sPendCnt[512];  /* pending uploads touching each page */
+ static uint32_t sVirtGen[512];  /* gGsPageGen steps that were pending uploads (gGsPageGen - sVirtGen: written content) */
+ static int sPendApplying;
+@@ -350,11 +356,11 @@
+             }
+             if (psm == 0x00) {
+                 uint32_t v;
+-                memcpy(&v, r->blob->data + ((y - r->ty) * r->tw + (x - r->tx)) * 4, 4);
++                memcpy(&v, (r->blob ? r->blob->data : r->src) + ((y - r->ty) * r->tw + (x - r->tx)) * 4, 4);
+                 return v;
+             } else {
+                 uint16_t v;
+-                memcpy(&v, r->blob->data + ((y - r->ty) * r->tw + (x - r->tx)) * 2, 2);
++                memcpy(&v, (r->blob ? r->blob->data : r->src) + ((y - r->ty) * r->tw + (x - r->tx)) * 2, 2);
+                 return v;
+             }
+         }
+@@ -483,6 +489,9 @@
+     uint32_t h;
+ 
+     page &= 511;
++    if (sLazyN != 0 && sPendCnt[page] != 0) {
++        pend_resolve_page(page); /* (the key takes the data's hash of what is pending there) */
++    }
+     if (!(valid[page] && seen[page] == gGsPageGen[page] - sVirtGen[page])) {
+         h = Gs_PageHashWritten(page);
+         hash[page] = h;
+@@ -1365,6 +1374,9 @@
+ 
+ static void pend_drop(int k) { /* (the record only: its data's reference goes too) */
+     uint32_t i, m;
++    if (sPend[k].born == sListNo) {
++        sHashDropB[GS_NO_PICTURE ? 1 : 0] += sPend[k].bytes;
++    }
+     for (i = sPend[k].first; i <= sPend[k].last; i++) {
+         sPendCnt[i & 511]--;
+         for (m = sPend[k].m->mask[i - sPend[k].first]; m != 0; m &= m - 1) { /* (blocks it was the newest on: none now) */
+@@ -1375,7 +1387,11 @@
+         }
+     }
+     sMaskFree[sMaskFreeN++] = sPend[k].m;
+-    sPend[k].blob->refs--;
++    if (sPend[k].blob != NULL) {
++        sPend[k].blob->refs--;
++    } else {
++        sLazyN--;
++    }
+     memmove(&sPend[k], &sPend[k + 1], (size_t)(sPendN - k - 1) * sizeof(GsPend));
+     sPendN--;
+ }
+@@ -1423,7 +1439,7 @@
+             continue;
+         }
+         sDst[sDstWhy[0] == 'r' ? 2 : sDstWhy[0] == 'u' ? 3 : sDstWhy[0] == 'f' ? 4 : 5]++;
+-        sDst[7] += r->blob->size;
++        sDst[7] += r->bytes;
+         gs.bitbltbuf = (uint64_t)r->dbp << 32 | (uint64_t)r->dbw << 48 | (uint64_t)r->dpsm << 56;
+         gs.tx = r->tx;
+         gs.ty = r->ty;
+@@ -1431,7 +1447,7 @@
+         gs.th = r->th;
+         gs.tpos = 0;
+         gs.transfer = 1;
+-        transfer_write(r->blob->data, r->blob->size);
++        transfer_write(r->blob ? r->blob->data : r->src, r->bytes);
+         for (i = r->first; i <= r->last; i++) {
+             sVirtGen[i & 511]--; /* (the same content for the texture cache, new written bytes) */
+         }
+@@ -1566,6 +1582,91 @@
+     return on;
+ }
+ 
++/* WiiU-PORT-LAB: lazy hashing of deferred uploads. Inside a list's walk an upload's data stays where the list
++   holds it until the list ends, so a deferred upload only notes where its data is; the hash (the data's key, and
++   its copy into the store) is taken when something needs the key (a texture lookup on its pages) or at the end of
++   the list. ~70 % of the bytes hashed in a fight were overwritten whole within the same list before anything read
++   them (measured on the console). BT4_LAZY_HASH=0: off; =2: also hashed at once and compared when resolved. */
++static int lazyhash_on(void) {
++    static int on = -1;
++    if (on < 0) {
++        on = getenv("BT4_LAZY_HASH") != NULL ? atoi(getenv("BT4_LAZY_HASH")) : 1;
++    }
++    return on;
++}
++static uint64_t upload_hash(const uint8_t *p, uint32_t full) {
++    extern uint64_t Port_Hash64(const void *src, uint32_t n) __attribute__((weak));
++    if (Port_Hash64 != NULL) {
++        return Port_Hash64(p, full);
++    } else {
++        uint32_t a = 2166136261u, c = 0x9E3779B9u ^ full, w, i;
++        for (i = 0; i < full; i += 4) {
++            memcpy(&w, p + i, 4);
++            a = (a ^ w) * 16777619u;
++            c = (c ^ a) * 2246822519u;
++        }
++        return (uint64_t)a << 32 | c;
++    }
++}
++static uint32_t pend_id(const GsPend *r, uint64_t h) {
++    return (uint32_t)(h ^ h >> 32) ^ (r->dbp * 2654435761u) ^ (r->tx << 21 | r->ty << 10 | r->dpsm) ^ (r->tw * 40503u + r->th);
++}
++/* Record k gets its hash and its stored copy; when the store has no room, it is written instead (with the earlier
++   uploads it overlaps). Returns 1 when the list of records changed. */
++static int pend_resolve(int k) {
++    GsPend *r = &sPend[k];
++    uint64_t h;
++    GsBlob *b;
++    if (r->blob != NULL) {
++        return 0;
++    }
++    DT0();
++    h = upload_hash(r->src, r->bytes);
++    DT1(4);
++    if (lazyhash_on() == 2 && h != r->h) {
++        static unsigned bad;
++        if (bad++ < 20) {
++            fprintf(stderr, "lazy hash: upload's data changed before the list's end: dbp %u %ux%u at %u,%u (%u bytes)\n", r->dbp, r->tw, r->th, r->tx, r->ty, r->bytes);
++        }
++    }
++    b = blob_get(r->src, r->bytes, h);
++    if (b == NULL) {
++        uint32_t want[512], i;
++        memset(want, 0, sizeof(want));
++        for (i = r->first; i <= r->last; i++) {
++            want[i & 511] |= r->m->mask[i - r->first];
++        }
++        sDstWhy = "full";
++        pend_apply_blocks(want);
++        return 1;
++    }
++    r->blob = b;
++    b->refs++;
++    r->id = pend_id(r, h);
++    sLazyN--;
++    return 0;
++}
++static void pend_resolve_page(uint32_t page) {
++    int k;
++    for (k = 0; k < sPendN && sLazyN != 0;) {
++        if (sPend[k].blob == NULL && page >= sPend[k].first && page <= sPend[k].last && pend_resolve(k)) {
++            k = 0;
++            continue;
++        }
++        k++;
++    }
++}
++static void pend_resolve_all(void) {
++    int k;
++    for (k = 0; k < sPendN && sLazyN != 0;) {
++        if (sPend[k].blob == NULL && pend_resolve(k)) {
++            k = 0;
++            continue;
++        }
++        k++;
++    }
++}
++
+ static void transfer_data2(const uint8_t *p, uint32_t bytes) {
+     uint32_t dbp = (gs.bitbltbuf >> 32) & 0x3FFF, dbw = (gs.bitbltbuf >> 48) & 0x3F, dpsm = (gs.bitbltbuf >> 56) & 0x3F;
+     uint32_t first, last, full, i;
+@@ -1597,31 +1698,22 @@
+     full = gs.tw * gs.th * (uint32_t)Gs_PsmBits(dpsm) / 8;
+     if (defer_on() && gs.tpos == 0 && bytes >= full && full >= 64 && (full & 3) == 0 && !(dbp == 0 && dbw == 8) &&
+         (dpsm == 0x00 || dpsm == 0x02 || dpsm == 0x0A || dpsm == 0x13 || dpsm == 0x14) && (first & 511) + (last - first) < 512) {
+-        extern uint64_t Port_Hash64(const void *src, uint32_t n) __attribute__((weak));
+-        uint64_t h;
++        uint64_t h = 0;
+         GsBlob *b;
+         GsPend *r;
+-        int k;
+-        DT0();
+-        if (Port_Hash64 != NULL) {
+-            h = Port_Hash64(p, full);
+-        } else {
+-            uint32_t a = 2166136261u, c = 0x9E3779B9u ^ full, w;
+-            for (i = 0; i < full; i += 4) {
+-                memcpy(&w, p + i, 4);
+-                a = (a ^ w) * 16777619u;
+-                c = (c ^ a) * 2246822519u;
+-            }
+-            h = (uint64_t)a << 32 | c;
++        int k, lazy = sListWalk && lazyhash_on() != 0;
++        if (!lazy || lazyhash_on() == 2) {
++            DT0();
++            h = upload_hash(p, full);
++            DT1(4);
+         }
+-        DT1(4);
+         if (sSerial >= 0xFFFFFF00u) { /* (the serial numbers start again: 4 billion uploads, some days of play) */
+             pend_sync_all();
+             memset(sOwner, 0, sizeof(sOwner));
+             sSerial = 0;
+         }
+-        b = blob_get(p, full, h);
+-        if (b != NULL) {
++        b = lazy ? NULL : blob_get(p, full, h);
++        if (lazy || b != NULL) {
+             /* an earlier pending upload of exactly this place and shape is overwritten whole: dropped */
+             for (k = 0; k < sPendN; k++) {
+                 if (sPend[k].dbp == dbp && sPend[k].dbw == dbw && sPend[k].dpsm == dpsm && sPend[k].tx == gs.tx &&
+@@ -1684,8 +1776,17 @@
+             r->first = first & 511;
+             r->last = r->first + (last - first);
+             r->blob = b;
+-            r->id = (uint32_t)(h ^ h >> 32) ^ (dbp * 2654435761u) ^ (gs.tx << 21 | gs.ty << 10 | dpsm) ^ (gs.tw * 40503u + gs.th);
+-            b->refs++;
++            r->born = sListNo;
++            r->bytes = full;
++            r->src = p;
++            r->h = h;
++            sHashB[GS_NO_PICTURE ? 1 : 0] += full;
++            if (b != NULL) {
++                r->id = pend_id(r, h);
++                b->refs++;
++            } else {
++                sLazyN++; /* (hashed when something needs its key, or at the end of the list: pend_resolve) */
++            }
+             sDst[0]++;
+             for (i = r->first; i <= r->last; i++) {
+                 sPendCnt[i & 511]++;
+@@ -2227,6 +2328,7 @@
+                     sRstLists[sk]++;
+                     if (++lists == 60) {
+                         int j;
++                        unsigned drawnN = sRstLists[0];
+                         for (j = 0; j < 2; j++) {
+                             uint64_t *r = sRstAll[j];
+                             unsigned m = sRstLists[j] ? sRstLists[j] : 1;
+@@ -2238,6 +2340,11 @@
+                             sRstLists[j] = 0;
+                         }
+                         fprintf(stderr, "render stats: %u vertex program calls, %u GIF runs, %u draws recorded a list\n", sRsCalls / 60, sRsGif / 60, sRsDraws / 60);
++                        GsVu1_StatsPrint(drawnN);
++                        fprintf(stderr, "render stats: uploads hashed (KB a list): drawn %u, of it dropped whole in the same list %u; not drawn %u, dropped %u\n",
++                                (unsigned)(sHashB[0] / (drawnN ? drawnN : 1) >> 10), (unsigned)(sHashDropB[0] / (drawnN ? drawnN : 1) >> 10),
++                                (unsigned)(sHashB[1] / (60 - drawnN ? 60 - drawnN : 1) >> 10), (unsigned)(sHashDropB[1] / (60 - drawnN ? 60 - drawnN : 1) >> 10));
++                        sHashB[0] = sHashB[1] = sHashDropB[0] = sHashDropB[1] = 0;
+                         sRsCalls = sRsGif = sRsDraws = 0;
+                         {
+                             extern unsigned gRsTexCalls, gRsTexRehash, gRsTexMade; /* gs_draw.c */
+@@ -2828,6 +2935,7 @@
+     extern void GsGpu_ListStart(void); /* gs_draw.c: BT3_DRAW_LOG times a picture from here */
+ 
+     GsGpu_ListStart();
++    sListWalk = 1;
+     while (at < sFrozenUsed) {
+         const uint32_t *b = sFrozen + at;
+         if (b[7] == 1) { /* (read where the game keeps it) */
+@@ -2877,11 +2985,16 @@
+ 
+     gGsResim = gPortResim;
+     GsGpu_ListStart();
++    sListWalk = 1;
+     walk_chain(tadr, tte, chain_block);
+     chain_end();
+ }
+ 
+ static void chain_end(void) {
++    if (sLazyN != 0) {
++        pend_resolve_all(); /* (the list's data goes now) */
++    }
++    sListWalk = 0;
+     if (getenv("BT3_GS_VERBOSE") != NULL && (sFrame < 4 || sFrame % 60 == 0)) {
+         fprintf(stderr, "gs: frame %u: %u DMA tags, %u VIF codes, %u DIRECT qwords, %u GIF tags, %u register writes, %u vertices, "
+                         "%u image qwords, %d targets\n", sFrame, sStat[0], sStat[1], sStat[2], sStat[3], sStat[4], sStat[5],
+@@ -2900,6 +3013,7 @@
+     }
+     memset(sPix, 0, sizeof(sPix));
+     memset(sStat, 0, sizeof(sStat));
++    sListNo++;
+     GsVu1_FrameEnd();
+     if (rstat_on()) {
+         extern uint32_t gsDrawCount; /* gs_draw.c */
+--- a/port/src/gs/gs_vu1.c
++++ b/port/src/gs/gs_vu1.c
+@@ -16,8 +16,27 @@
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
++#include <time.h>
+ #include "gs_internal.h"
+ 
++/* WiiU-PORT-LAB: BT4_RENDER_STATS: the vertex program stage split by program (keyed by its size in instructions)
++   and, inside the shader versions, the time in the GIF interpreter (TEX0 packets) and in the GPU back end's draw. */
++static int vst_on(void) {
++    static int on = -1;
++    if (on < 0) {
++        on = getenv("BT4_RENDER_STATS") != NULL && atoi(getenv("BT4_RENDER_STATS")) != 0;
++    }
++    return on;
++}
++static uint64_t vst_ns(void) {
++    struct timespec ts;
++    clock_gettime(CLOCK_MONOTONIC, &ts);
++    return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
++}
++static struct { unsigned size, calls, instr; uint64_t ns; } sVst[16];
++static uint64_t sVstGifNs, sVstDrawNs, sVstRegNs;
++#define VT(acc, expr) do { if (vst_on()) { uint64_t t0_ = vst_ns(); expr; acc += vst_ns() - t0_; } else { expr; } } while (0)
++
+ typedef union Reg {
+     float f[4];
+     uint32_t u[4];
+@@ -593,10 +612,10 @@
+     for (layer = 0; layer < 2; layer++) {
+         memcpy(pkt, &vu.mem[top * 16], 16);
+         memcpy(pkt + 16, &vu.mem[(top + 1 + (uint32_t)layer) * 16], 16);
+-        Gs_Gif(pkt, 2); /* the layer's TEX0 */
++        VT(sVstGifNs, Gs_Gif(pkt, 2)); /* the layer's TEX0 */
+         memcpy(tag, &vu.mem[(top + 3 + (uint32_t)layer) * 16], 16);
+-        Gs_RegWrite(0, (tag[0] >> 47) & 0x7FF); /* PRIM from the tag */
+-        GsGpu_DrawVu0(layer, (int)((tag[0] >> 56) & 1), (const float *)&vu.mem[(top + 5) * 16], count, (const float *)vu.mem);
++        VT(sVstRegNs, Gs_RegWrite(0, (tag[0] >> 47) & 0x7FF)); /* PRIM from the tag */
++        VT(sVstDrawNs, GsGpu_DrawVu0(layer, (int)((tag[0] >> 56) & 1), (const float *)&vu.mem[(top + 5) * 16], count, (const float *)vu.mem));
+     }
+     sStatKicks++;
+     return 1;
+@@ -624,10 +643,10 @@
+     for (layer = 0; layer < 2; layer++) {
+         memcpy(pkt, &vu.mem[top * 16], 16);
+         memcpy(pkt + 16, layer == 0 ? &vu.mem[(top + 1) * 16] : &vu.mem[26 * 16], 16);
+-        Gs_Gif(pkt, 2); /* the layer's TEX0 */
++        VT(sVstGifNs, Gs_Gif(pkt, 2)); /* the layer's TEX0 */
+         memcpy(tag, &vu.mem[(top + 3 + (uint32_t)layer) * 16], 16);
+-        Gs_RegWrite(0, (tag[0] >> 47) & 0x7FF); /* PRIM from the tag */
+-        GsGpu_DrawVu0(layer == 0 ? 0 : 5, (int)((tag[0] >> 56) & 1), (const float *)&vu.mem[(top + 5) * 16], count, (const float *)vu.mem);
++        VT(sVstRegNs, Gs_RegWrite(0, (tag[0] >> 47) & 0x7FF)); /* PRIM from the tag */
++        VT(sVstDrawNs, GsGpu_DrawVu0(layer == 0 ? 0 : 5, (int)((tag[0] >> 56) & 1), (const float *)&vu.mem[(top + 5) * 16], count, (const float *)vu.mem));
+     }
+     sStatKicks++;
+     return 1;
+@@ -648,9 +667,9 @@
+     if (count < 3 || top + 3 + count * 3 > 1024) {
+         return 0;
+     }
+-    Gs_Gif(&vu.mem[top * 16], 2);
+-    Gs_RegWrite(0, (tag[0] >> 47) & 0x7FF);
+-    GsGpu_DrawVu4((int)((tag[0] >> 56) & 1), (const float *)&vu.mem[(top + 3) * 16], count, (const float *)vu.mem);
++    VT(sVstGifNs, Gs_Gif(&vu.mem[top * 16], 2));
++    VT(sVstRegNs, Gs_RegWrite(0, (tag[0] >> 47) & 0x7FF));
++    VT(sVstDrawNs, GsGpu_DrawVu4((int)((tag[0] >> 56) & 1), (const float *)&vu.mem[(top + 3) * 16], count, (const float *)vu.mem));
+     sStatKicks++;
+     return 1;
+ }
+@@ -676,11 +695,11 @@
+     memcpy(&consts[0], &vu.mem[0], 10 * 16);          /* bones and pivots: as in program 0 */
+     memcpy(&consts[56], &vu.mem[11 * 16], 4 * 16);    /* screen matrix: program 0 has it at 14..17 */
+     memcpy(&consts[88], &vu.mem[10 * 16], 16);        /* colour: program 0's layer 0 colour at 22 */
+-    Gs_Gif(&vu.mem[top * 16], 2);
+-    Gs_RegWrite(0, (tag[0] >> 47) & 0x7FF); /* PRIM from the tag */
++    VT(sVstGifNs, Gs_Gif(&vu.mem[top * 16], 2));
++    VT(sVstRegNs, Gs_RegWrite(0, (tag[0] >> 47) & 0x7FF)); /* PRIM from the tag */
+     /* the context is the one of the PRIM in force, not the tag's: the shadow passes run with PRMODECONT.AC = 0,
+        where the attributes (texturing, blending, context) come from PRMODE and the tag only gives the type */
+-    GsGpu_DrawVu0(2, (int)((gGs.prim >> 9) & 1), (const float *)&vu.mem[(top + 5) * 16], count, consts);
++    VT(sVstDrawNs, GsGpu_DrawVu0(2, (int)((gGs.prim >> 9) & 1), (const float *)&vu.mem[(top + 5) * 16], count, consts));
+     sStatKicks++;
+     return 1;
+ }
+@@ -714,9 +733,9 @@
+         memcpy(&consts[56], &vu.mem[4 * 16], 4 * 16);   /* screen matrix */
+         memcpy(&consts[91], &vu.mem[12 * 16 + 12], 4);  /* the mesh's alpha */
+     }
+-    Gs_Gif(&vu.mem[top * 16], 2);
+-    Gs_RegWrite(0, (tag[0] >> 47) & 0x7FF);
+-    GsGpu_DrawVu0(layer, (int)((tag[0] >> 56) & 1), (const float *)&vu.mem[(top + 3) * 16], count, consts);
++    VT(sVstGifNs, Gs_Gif(&vu.mem[top * 16], 2));
++    VT(sVstRegNs, Gs_RegWrite(0, (tag[0] >> 47) & 0x7FF));
++    VT(sVstDrawNs, GsGpu_DrawVu0(layer, (int)((tag[0] >> 56) & 1), (const float *)&vu.mem[(top + 3) * 16], count, consts));
+     sStatKicks++;
+     return 1;
+ }
+@@ -732,14 +751,14 @@
+     if (count < 3 || top + 3 + count * 4 > 1024) {
+         return 0;
+     }
+-    Gs_RegWrite(0, (tag[0] >> 47) & 0x7FF);
+-    GsGpu_DrawVu6((int)((gGs.prim >> 9) & 1), (const float *)&vu.mem[(top + 3) * 16], count, (const float *)vu.mem);
++    VT(sVstRegNs, Gs_RegWrite(0, (tag[0] >> 47) & 0x7FF));
++    VT(sVstDrawNs, GsGpu_DrawVu6((int)((gGs.prim >> 9) & 1), (const float *)&vu.mem[(top + 3) * 16], count, (const float *)vu.mem));
+     sStatKicks++;
+     return 1;
+ }
+ 
+ /* MSCAL / MSCALF (addr = instruction address) or MSCNT (addr < 0: continue where the last run stopped). */
+-void GsVu1_Call(int addr) {
++static void call_inner(int addr) {
+     if (!GS_NO_PICTURE) {
+         GsVu1_LazyFlush();
+     }
+@@ -860,6 +879,42 @@
+     run(addr < 0 ? vu.pc : (uint32_t)addr);
+ }
+ 
++void GsVu1_Call(int addr) {
++    uint64_t t0;
++    unsigned before, k;
++
++    if (!vst_on() || GS_NO_PICTURE) {
++        call_inner(addr);
++        return;
++    }
++    t0 = vst_ns();
++    before = sStatInstr;
++    call_inner(addr);
++    for (k = 0; k < 15 && sVst[k].calls != 0 && sVst[k].size != sProgSize; k++) {
++    }
++    sVst[k].size = sProgSize;
++    sVst[k].calls++;
++    sVst[k].instr += sStatInstr - before;
++    sVst[k].ns += vst_ns() - t0;
++}
++
++/* (gs_core.c, every `lists` drawn lists) */
++void GsVu1_StatsPrint(unsigned lists) {
++    unsigned k;
++
++    if (lists == 0) {
++        lists = 1;
++    }
++    for (k = 0; k < 16 && sVst[k].calls != 0; k++) {
++        fprintf(stderr, "render stats: vertex program of %u instructions: %u calls, %u us, %u instructions interpreted a list\n", sVst[k].size,
++                sVst[k].calls / lists, (unsigned)(sVst[k].ns / lists / 1000), sVst[k].instr / lists);
++    }
++    fprintf(stderr, "render stats: shader versions: GIF %u us, PRIM %u us, GPU draws %u us a list\n", (unsigned)(sVstGifNs / lists / 1000),
++            (unsigned)(sVstRegNs / lists / 1000), (unsigned)(sVstDrawNs / lists / 1000));
++    memset(sVst, 0, sizeof(sVst));
++    sVstGifNs = sVstDrawNs = sVstRegNs = 0;
++}
++
+ void GsVu1_FrameEnd(void) {
+     GsVu1_LazyFlush(); /* (the end of the list: the data it points at is not kept) */
+     int k, i;
+--- a/port/src/gs/gs_internal.h
++++ b/port/src/gs/gs_internal.h
+@@ -61,6 +61,7 @@
+ int GsVu1_UnpackLazy(uint32_t cmd, uint32_t num, uint32_t imm, const uint32_t *data);
+ void GsVu1_LazyFlush(void);
+ void GsVu1_Call(int addr);
++void GsVu1_StatsPrint(unsigned lists);
+ void GsVu1_FrameEnd(void);
+ 
+ /* GPU back end (gs_gpu.c). Primitive = PRIM type: 0 point, 1 line, 3 triangle, 6 sprite (strips and fans arrive

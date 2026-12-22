@@ -1,0 +1,80 @@
+WiiU-PORT-LAB: gs_core: a third list copy held so a list's pending uploads are hashed at the next list's end (BT4_LIST_HOLD)
+Also sets the profiler's gate (BT4_PROF_GATE) in run_frozen, once the frame skip is known.
+
+--- a/port/src/gs/gs_core.c
++++ b/port/src/gs/gs_core.c
+@@ -2182,9 +2182,22 @@
+ static int sRunBuf = -1;           /* the copy the render thread is reading, -1 none */
+ static const uint32_t *sRunFz;     /* (and its start and length, for run_frozen) */
+ static size_t sRunUsed;
+-static uint32_t *sFzAl[2], *sFzRaw[2];
+-static size_t sFzSize[2];
++static uint32_t *sFzAl[3], *sFzRaw[3];
++static size_t sFzSize[3];
+ static int sFzCur;                 /* the copy the game is writing */
++/* WiiU-PORT-LAB: BT4_LIST_HOLD (on unless =0): a third copy, so that the deferred uploads a list leaves unhashed
++   (lazy records, pend_resolve) need not be hashed at its end: its copy is held through the next list, at whose end
++   those still pending are hashed. Most are the textures the game sends again each tick to the same place, dropped
++   unhashed when the next list overwrites them: in a list not drawn on the console that end-of-list hashing was 18 %
++   of the render thread's time. The game never writes the copy held nor the one being read. */
++static int sHeldBuf = -1;
++static int hold_on(void) {
++    static int on = -1;
++    if (on < 0) {
++        on = getenv("BT4_LIST_HOLD") == NULL || atoi(getenv("BT4_LIST_HOLD")) != 0;
++    }
++    return on;
++}
+ static int ahead_on(void) {
+     if (sAhead < 0) {
+         sAhead = getenv("BT4_LIST_AHEAD") != NULL && atoi(getenv("BT4_LIST_AHEAD")) != 0;
+@@ -2995,7 +3008,8 @@
+             while (sPendList.valid || (sJob != 0 && sJob != 2)) {
+                 pthread_cond_wait(&sDone, &sLock);
+             }
+-            sFzCur = sRunBuf == 0 ? 1 : 0; /* (the copy not being read) */
++            for (sFzCur = 0; sFzCur < 2 && (sFzCur == sRunBuf || sFzCur == sHeldBuf); sFzCur++) {
++            } /* (the copy not being read nor held) */
+             pthread_mutex_unlock(&sLock);
+         } else {
+             render_wait(); /* the previous list must be finished before this one starts (the PS2's sceGsSyncPath) */
+@@ -3286,6 +3300,12 @@
+     extern void GsGpu_ListStart(void); /* gs_draw.c: BT3_DRAW_LOG times a picture from here */
+ 
+     GsGpu_ListStart();
++    {   /* (the profiler's gate, wiiu_main.c BT4_PROF_GATE: once the frame skip is decided, in GsGpu_ListStart) */
++        extern volatile int gPortProfGate __attribute__((weak));
++        if (&gPortProfGate != NULL && gPortProfGate != 0) {
++            gPortProfGate = GS_NO_PICTURE ? 2 : 1;
++        }
++    }
+     sListWalk = 1;
+     const uint32_t *fz = sRunFz != NULL ? sRunFz : sFrozen;
+     size_t used = sRunFz != NULL ? sRunUsed : sFrozenUsed;
+@@ -3349,8 +3369,25 @@
+ }
+ 
+ static void chain_end(void) {
++    int hold = hold_on() && ahead_on() && sThreaded && sRunBuf >= 0 && sRunFz != NULL && pthread_equal(pthread_self(), sThread);
+     if (sLazyN != 0) {
+-        pend_resolve_all(); /* (the list's data goes now) */
++        if (hold) { /* (the list before's data goes now; this list's stays, held: sHeldBuf) */
++            int k;
++            for (k = 0; k < sPendN && sLazyN != 0;) {
++                if (sPend[k].blob == NULL && sPend[k].born != sListNo && pend_resolve(k)) {
++                    k = 0;
++                    continue;
++                }
++                k++;
++            }
++        } else {
++            pend_resolve_all(); /* (the list's data goes now) */
++        }
++    }
++    if (hold || sHeldBuf >= 0) {
++        pthread_mutex_lock(&sLock);
++        sHeldBuf = hold && sLazyN != 0 ? sRunBuf : -1;
++        pthread_mutex_unlock(&sLock);
+     }
+     sListWalk = 0;
+     if (getenv("BT3_GS_VERBOSE") != NULL && (sFrame < 4 || sFrame % 60 == 0)) {

@@ -1,0 +1,57 @@
+WiiU-PORT-LAB: Menu text: a default font id and the port settings' defaults for the Wii U
+Work in progress for task 10.4 (TrueType menu text); without the BT3 USA data it stays inactive.
+
+--- a/port/src/gs/gs_draw.c
++++ b/port/src/gs/gs_draw.c
+@@ -4133,9 +4133,9 @@
+     /* (one strength for both until 2026-10-21: a saved "glow" is the glare's too until it has its own) */
+     gsGlarePercent = getenv("BT3_GLARE") != NULL ? atoi(getenv("BT3_GLARE")) : Port_Setting("glare", gsGlowPercent);
+     gsSharpBlur = (getenv("BT3_SHARP_BLUR") != NULL ? atoi(getenv("BT3_SHARP_BLUR")) : Port_Setting("sharp_blur", 1)) != 0;
+-    MenuText_SetFontId(Port_Setting("menu_font_id", 0));
+-    MenuText_SetBattleFontId(Port_Setting("battle_font_id", 0));
+-    MenuText_SetSharedFontId(Port_Setting("text_font_id", 0));
++    MenuText_SetFontId(Port_Setting("menu_font_id", MenuText_DefaultFontId(MENU_TEXT_MENU)));
++    MenuText_SetBattleFontId(Port_Setting("battle_font_id", MenuText_DefaultFontId(MENU_TEXT_BATTLE)));
++    MenuText_SetSharedFontId(Port_Setting("text_font_id", MenuText_DefaultFontId(MENU_TEXT_DIALOGUE)));
+     sTexPackOn = Port_Setting("texture_pack", 1) != 0;
+     sSmooth2d = getenv("BT3_2D_SMOOTH") != NULL ? atoi(getenv("BT3_2D_SMOOTH")) != 0 : Port_Setting("smooth_2d", 1) != 0;
+     gPortMusicPercent = Port_Setting("music", 100);
+--- a/port/src/gs/menu_text.c
++++ b/port/src/gs/menu_text.c
+@@ -697,6 +697,11 @@
+     return r;
+ }
+ 
++int MenuText_DefaultFontId(int setting) {
++    const char *e = getenv("BT3_FONT_DEFAULT");
++    return e != NULL && atoi(e) != 0 ? MenuText_FirstFontId(setting) : 0;
++}
++
+ int MenuText_FirstFontId(int setting) {
+     static const int roles[] = {FONT_MENU, FONT_DIALOGUE, FONT_BATTLE};
+     int i, id = 0;
+@@ -1230,9 +1235,9 @@
+     pthread_mutex_unlock(&sLock);
+     /* Choosing a language must not discard the user's explicit font choices.
+        Original (zero) remains the default for every language, including PT-BR. */
+-    MenuText_SetFontId(Port_Setting("menu_font_id", 0));
+-    MenuText_SetBattleFontId(Port_Setting("battle_font_id", 0));
+-    MenuText_SetSharedFontId(Port_Setting("text_font_id", 0));
++    MenuText_SetFontId(Port_Setting("menu_font_id", MenuText_DefaultFontId(MENU_TEXT_MENU)));
++    MenuText_SetBattleFontId(Port_Setting("battle_font_id", MenuText_DefaultFontId(MENU_TEXT_BATTLE)));
++    MenuText_SetSharedFontId(Port_Setting("text_font_id", MenuText_DefaultFontId(MENU_TEXT_DIALOGUE)));
+ }
+ 
+ /* Decode strictly, skipping characters absent from the selected font. Malformed UTF-8 keeps the original row. */
+--- a/port/src/gs/menu_text.h
++++ b/port/src/gs/menu_text.h
+@@ -31,6 +31,9 @@
+ const char *MenuText_FontName(int choice);
+ int MenuText_FontId(int choice);
+ int MenuText_FirstFontId(int setting); /* first listed font for a setting, even before labels.tsv exists */
++/* WiiU-PORT-LAB: the font a setting has when the settings file does not name one: 0 (the disc's own lettering),
++   or with $BT3_FONT_DEFAULT=1 (the Wii U build sets it) the first listed font for that setting. */
++int MenuText_DefaultFontId(int setting);
+ /* For drawing in a listed font elsewhere (the fight panels): its file once checked (0: not usable); the choice a
+    saved id names (0: none). */
+ int MenuText_FontFile(int choice, char *out, int size);

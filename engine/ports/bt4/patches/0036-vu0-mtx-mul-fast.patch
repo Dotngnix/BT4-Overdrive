@@ -1,0 +1,205 @@
+WiiU-PORT-LAB: Mtx_Mul's sixteen VU0 operations at once in the processor's arithmetic, flags and registers as the operations leave them; the multiply in integers on the Wii U
+
+--- a/src/port/vu0_a.c
++++ b/src/port/vu0_a.c
+@@ -1574,7 +1574,74 @@
+ 
+ /* 0x1201B8: dst.row[i] = ((a.row0 * b[i].x + a.row1 * b[i].y) + a.row2 * b[i].z) + a.row3 * b[i].w for i = 0..3,
+  * four components each. Everything is loaded before anything is stored (dst may alias a or b). */
++#if defined(REF_VU0_EXTERN_ARITH) && !defined(REF_VU0_A_STANDALONE)
++/* WiiU-PORT-LAB: the sixteen operations at once in the processor's arithmetic where that is exact
++   (port/src/plat_fastvec.c Port_FastMtxMul: every step's four results, steps[16 * i + 4 * k], k = 0..3 the
++   vmula / vmadda / vmadda / vmadd of row i). Registers, ACC and the flags are left as the operations below leave
++   them: the flags set step by step. BT4_FASTVEC_CHECK=1: each one run both ways and the whole state compared. */
++extern int Port_FastMtxMul(const uint32_t *a, const uint32_t *b, uint32_t *steps);
++extern int gFastvecCheck;
++extern unsigned gFastvecMtxChecked, gFastvecMtxDiffer;
++static int mtx_mul_fast(RefMtx44 *dst, RefMtx44 *a, RefMtx44 *b) {
++    uint32_t A[16], B[16], steps[64];
++    int i, k;
++    if (mode(0) || mode(2)) {
++        return 0;
++    }
++    memcpy(A, a, 64);
++    memcpy(B, b, 64);
++    if (!Port_FastMtxMul(A, B, steps)) {
++        return 0;
++    }
++    for (i = 0; i < 4; i++) {
++        memcpy(&VF(4 + i), A + 4 * i, 16);
++    }
++    for (i = 0; i < 4; i++) {
++        for (k = 0; k < 4; k++) {
++            setFlags(steps + 16 * i + 4 * k, M_XYZW);
++        }
++        memcpy(&VF(8 + i), steps + 16 * i + 12, 16);
++    }
++    memcpy(&gRefVu0.acc, steps + 48 + 8, 16);
++    memcpy(dst, steps + 12, 16);
++    memcpy(AT(dst, 0x10), steps + 28, 16);
++    memcpy(AT(dst, 0x20), steps + 44, 16);
++    memcpy(AT(dst, 0x30), steps + 60, 16);
++    return 1;
++}
++static void mtx_mul_ref(RefMtx44 *dst, RefMtx44 *a, RefMtx44 *b);
+ void Ref_Mtx_Mul(RefMtx44 *dst, RefMtx44 *a, RefMtx44 *b) {
++    if (gFastvecCheck) {
++        RefVu0State before = gRefVu0, fast;
++        uint32_t in[32], outFast[16];
++        int done;
++        memcpy(in, a, 64);
++        memcpy(in + 16, b, 64);
++        done = mtx_mul_fast(dst, a, b);
++        if (done) {
++            fast = gRefVu0;
++            memcpy(outFast, dst, 64);
++            gRefVu0 = before;
++            memcpy(a, in, 64); /* (dst may be a or b) */
++            memcpy(b, in + 16, 64);
++            mtx_mul_ref(dst, a, b);
++            gFastvecMtxChecked++;
++            if (memcmp(&fast, &gRefVu0, sizeof fast) != 0 || memcmp(outFast, dst, 64) != 0) {
++                gFastvecMtxDiffer++;
++            }
++            return;
++        }
++        mtx_mul_ref(dst, a, b);
++        return;
++    }
++    if (!mtx_mul_fast(dst, a, b)) {
++        mtx_mul_ref(dst, a, b);
++    }
++}
++static void mtx_mul_ref(RefMtx44 *dst, RefMtx44 *a, RefMtx44 *b) {
++#else
++void Ref_Mtx_Mul(RefMtx44 *dst, RefMtx44 *a, RefMtx44 *b) {
++#endif
+     op_lqc2(4, a);                         /* 1201B8  lqc2 vf4, 0x0(a1) */
+     op_lqc2(5, AT(a, 0x10));               /* 1201BC  lqc2 vf5, 0x10(a1) */
+     op_lqc2(6, AT(a, 0x20));               /* 1201C0  lqc2 vf6, 0x20(a1) */
+--- a/port/src/plat_fastvec.c
++++ b/port/src/plat_fastvec.c
+@@ -76,6 +76,25 @@
+  * ---------------------------------------------------------------------------------------------------------- */
+ #include "softfloat_ps2_inl.h"
+ 
++#if defined(__PPC__) || defined(WPL_FASTADD_INT)
++/* WiiU-PORT-LAB: the product in integers on the Wii U, as Port_FastAdd below: the double way moved both operands
++   and the result between integer and floating-point registers through memory (three load-hit-stores a call;
++   Port_FastMul was 9.7 % of the game thread on the console). The two 24-bit mantissas' product (2^46 .. 2^48)
++   cut to 24 bits is the PS2's; results outside the ordinary range take the long way, as below. 300 million
++   pairs compared with mul_core on a PC (ordinary, near-zero and near-overflow exponents): none differed. */
++uint32_t Port_FastMul(uint32_t a, uint32_t b) {
++    uint32_t ea = EXP(a), eb = EXP(b);
++    if (ea - 1u < 254u && eb - 1u < 254u) {
++        uint64_t m = (uint64_t)MANT(a) * MANT(b);
++        uint32_t top = (uint32_t)(m >> 47);
++        uint32_t er = ea + eb - 127u + top; /* (unsigned: below 1 it wraps and is refused) */
++        if (er - 1u < 254u) {
++            return ((a ^ b) & SIGN) | (er << 23) | ((uint32_t)(m >> (23 + top)) & 0x7FFFFFu);
++        }
++    }
++    return mul_core(a, b, 0);
++}
++#else
+ uint32_t Port_FastMul(uint32_t a, uint32_t b) {
+     if ((uint32_t)(EXP(a) - 1) < 254u && (uint32_t)(EXP(b) - 1) < 254u) {
+         float fa, fb, f;
+@@ -96,6 +115,7 @@
+     }
+     return mul_core(a, b, 0);
+ }
++#endif
+ 
+ #if defined(__PPC__) || defined(WPL_FASTADD_INT)
+ /* WiiU-PORT-LAB: the same sum in integers, for the Wii U. Its processor has no move between integer and floating-point
+@@ -373,3 +393,89 @@
+     return 1;
+ }
+ #endif
++
++/*
++ * WiiU-PORT-LAB: Mtx_Mul of src/port/vu0_a.c (sceVu0MulMatrix), sixteen VU0 operations: for each row i of b,
++ * vmulax / vmadday / vmaddaz / vmaddw: s1 = a0 * b[i].x, s2 = s1 + a1 * b[i].y, s3 = s2 + a2 * b[i].z,
++ * s4 = s3 + a3 * b[i].w, four components each, every step cut at 24 bits. steps[16 * i + 4 * k] receives step k + 1
++ * of row i (the caller sets the flags and registers from them). Returns 1 if steps was written.
++ */
++unsigned gFastvecMtxChecked, gFastvecMtxDiffer;
++static int mtx_mul_wide(const uint32_t *a, const uint32_t *b, uint32_t *steps) {
++    unsigned bad = 0;
++    double A[16], st[64];
++    int i, c, k;
++
++    for (k = 0; k < 16; k++) {
++        A[k] = wide(a[k], &bad);
++    }
++    for (i = 0; i < 4; i++) {
++        double vx = wide(b[4 * i], &bad), vy = wide(b[4 * i + 1], &bad), vz = wide(b[4 * i + 2], &bad), vw = wide(b[4 * i + 3], &bad);
++        for (c = 0; c < 4; c++) {
++            double s1 = mul(A[c], vx, &bad);
++            double s2 = add(s1, mul(A[4 + c], vy, &bad), &bad);
++            double s3 = add(s2, mul(A[8 + c], vz, &bad), &bad);
++            double s4 = add(s3, mul(A[12 + c], vw, &bad), &bad);
++            st[16 * i + c] = s1;
++            st[16 * i + 4 + c] = s2;
++            st[16 * i + 8 + c] = s3;
++            st[16 * i + 12 + c] = s4;
++        }
++    }
++    if (bad) {
++        return 0;
++    }
++    for (k = 0; k < 64; k++) {
++        float f = (float)st[k]; /* exact: 24 bits, in range */
++        __builtin_memcpy(&steps[k], &f, sizeof(f));
++    }
++    return 1;
++}
++
++#if defined(__PPC__) && !defined(WPL_FASTVEC_NO_RZ)
++/* On the Wii U in single precision rounding toward zero, as Port_FastMtxApply (the same chain, the same operand
++   range check: every step stays ordinary). The 32 operands are read once; the double way above otherwise. */
++/* (volatile: kept between the two mode changes; a plain asm with only register operands may be moved across them) */
++static inline float rzv_mul(float a, float b) { float x; __asm__ volatile("fmuls %0,%1,%2" : "=f"(x) : "f"(a), "f"(b)); return x; }
++static inline float rzv_add(float a, float b) { float x; __asm__ volatile("fadds %0,%1,%2" : "=f"(x) : "f"(a), "f"(b)); return x; }
++
++int Port_FastMtxMul(const uint32_t *a, const uint32_t *b, uint32_t *steps) {
++    const float *af = (const float *)a, *bf = (const float *)b;
++    float *sf = (float *)steps;
++    unsigned bad = 0, k;
++    int i;
++
++    for (k = 0; k < 16; k++) {
++        uint32_t w = a[k], x = b[k];
++        bad |= ((w & 0x7FFFFFFFu) != 0) & (((w >> 23 & 0xFF) - 96u) > 84u);
++        bad |= ((x & 0x7FFFFFFFu) != 0) & (((x >> 23 & 0xFF) - 96u) > 84u);
++    }
++    if (bad || !rz_works()) {
++        gFastvecWide++;
++        return mtx_mul_wide(a, b, steps);
++    }
++    {
++        float a0 = af[0], a1 = af[1], a2 = af[2], a3 = af[3], a4 = af[4], a5 = af[5], a6 = af[6], a7 = af[7];
++        float a8 = af[8], a9 = af[9], a10 = af[10], a11 = af[11], a12 = af[12], a13 = af[13], a14 = af[14], a15 = af[15];
++        __asm__ volatile("mtfsfi 7,1" : : : "memory"); /* (toward zero; back to nearest below: see Port_FastMtxApply) */
++        for (i = 0; i < 4; i++) {
++            float vx = bf[4 * i], vy = bf[4 * i + 1], vz = bf[4 * i + 2], vw = bf[4 * i + 3];
++            float p0 = rzv_mul(a0, vx), p1 = rzv_mul(a1, vx), p2 = rzv_mul(a2, vx), p3 = rzv_mul(a3, vx);
++            float q0 = rzv_add(p0, rzv_mul(a4, vy)), q1 = rzv_add(p1, rzv_mul(a5, vy)), q2 = rzv_add(p2, rzv_mul(a6, vy)), q3 = rzv_add(p3, rzv_mul(a7, vy));
++            float r0 = rzv_add(q0, rzv_mul(a8, vz)), r1 = rzv_add(q1, rzv_mul(a9, vz)), r2 = rzv_add(q2, rzv_mul(a10, vz)), r3 = rzv_add(q3, rzv_mul(a11, vz));
++            float o0 = rzv_add(r0, rzv_mul(a12, vw)), o1 = rzv_add(r1, rzv_mul(a13, vw)), o2 = rzv_add(r2, rzv_mul(a14, vw)), o3 = rzv_add(r3, rzv_mul(a15, vw));
++            float *st = sf + 16 * i;
++            st[0] = p0, st[1] = p1, st[2] = p2, st[3] = p3;
++            st[4] = q0, st[5] = q1, st[6] = q2, st[7] = q3;
++            st[8] = r0, st[9] = r1, st[10] = r2, st[11] = r3;
++            st[12] = o0, st[13] = o1, st[14] = o2, st[15] = o3;
++        }
++        __asm__ volatile("mtfsfi 7,0" : : : "memory"); /* (after every store above: the "memory" keeps them before it) */
++    }
++    return 1;
++}
++#else
++int Port_FastMtxMul(const uint32_t *a, const uint32_t *b, uint32_t *steps) {
++    return mtx_mul_wide(a, b, steps);
++}
++#endif

@@ -1,0 +1,51 @@
+WiiU-PORT-LAB: gs_core: the core-0 helper holds while the program is not in the foreground or is ending (gWplHold)
+
+--- a/port/src/gs/gs_core.c
++++ b/port/src/gs/gs_core.c
+@@ -25,6 +25,7 @@
+ #include <pthread.h>
+ #include <string.h>
+ #include <time.h>
++#include <unistd.h> /* WiiU-PORT-LAB: usleep (prehash_thread hold) */
+ #include "gs_internal.h"
+ #include "../../include/port_render_markers.h"
+ #include "../port_addr.h"
+@@ -2635,6 +2636,14 @@
+         }
+     }
+ }
++/* WiiU-PORT-LAB: the platform's "hold" (wiiu_main.c gWplHold): set while the program is not in the foreground
++   or is ending. The helper then takes no job (they stay posted for when it comes back) and leaves the walk it is in
++   (a walk cut short is as one that met a bad header: what it did not hash is hashed where it is looked up). At an
++   exit it read a list copy while the foreground was being released: a fault, then a hung console. */
++extern volatile int gWplHold __attribute__((weak));
++static int prehash_held(void) {
++    return &gWplHold != NULL && gWplHold != 0;
++}
+ static void *prehash_thread(void *arg) {
+     (void)arg;
+     for (;;) {
+@@ -2642,7 +2651,13 @@
+         const uint32_t *fz;
+         size_t used, at = 0;
+         pthread_mutex_lock(&sPreLock);
+-        while (!sPreJob.valid && !sCpJob.valid) {
++        while ((!sPreJob.valid && !sCpJob.valid) || prehash_held()) {
++            if (prehash_held()) {
++                pthread_mutex_unlock(&sPreLock);
++                usleep(5000);
++                pthread_mutex_lock(&sPreLock);
++                continue;
++            }
+             pthread_cond_wait(&sPreCond, &sPreLock);
+         }
+         if (sCpJob.valid) {
+@@ -2658,7 +2673,7 @@
+         w.cl = w.wl = 4;
+         sPreJob.valid = 0;
+         pthread_mutex_unlock(&sPreLock);
+-        while (at + 8 <= used && sPreGen[w.buf] == w.gen) { /* (as run_frozen) */
++        while (at + 8 <= used && sPreGen[w.buf] == w.gen && !prehash_held()) { /* (as run_frozen) */
+             const uint32_t *b = fz + at;
+             if (sCpJob.valid) { /* (a list's copies come first: the render thread may be waiting for them) */
+                 fzasync_run();

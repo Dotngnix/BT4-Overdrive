@@ -1,0 +1,70 @@
+WiiU-PORT-LAB: The PS2 add and multiply's integer ways inline in softfloat_ps2_inl.h on the Wii U (WPL_FAST_CALLS_OUTLINE: calls as before)
+
+--- a/port/src/softfloat_ps2_inl.h
++++ b/port/src/softfloat_ps2_inl.h
+@@ -52,12 +52,65 @@
+ extern uint32_t Port_FastMul(uint32_t a, uint32_t b);
+ static inline uint32_t add_core_long(uint32_t a, uint32_t b, int nearest);
+ static inline uint32_t mul_core_long(uint32_t a, uint32_t b, int nearest);
++#if (defined(__PPC__) || defined(WPL_FASTADD_INT)) && !defined(WPL_FAST_CALLS_OUTLINE)
++/* WiiU-PORT-LAB: on the Wii U the integer ways of plat_fastvec.c's Port_FastAdd / Port_FastMul, here inline: every
++   add of the game went ps2__addsf3 -> fpu_add -> add_core -> Port_FastAdd, and the calls cost as much as the sum
++   (together ~25 % of the game thread on the console). The same code, the same cases sent the long way (which stays
++   out of line); WPL_FAST_CALLS_OUTLINE: through the calls as before. */
++__attribute__((noinline, unused)) static uint32_t add_slow(uint32_t a, uint32_t b) { return add_core_long(a, b, 0); }
++__attribute__((noinline, unused)) static uint32_t mul_slow(uint32_t a, uint32_t b) { return mul_core_long(a, b, 0); }
++static inline __attribute__((always_inline, unused)) uint32_t add_fast(uint32_t a, uint32_t b) {
++    uint32_t ea = EXP(a), eb = EXP(b);
++    if (__builtin_expect(ea - 1u < 254u && eb - 1u < 254u && (uint32_t)((int32_t)ea - (int32_t)eb + 28) <= 56u, 1)) {
++        uint32_t sign, er, top, m;
++        uint64_t x, y, sum;
++        int d;
++        if (ea < eb || (ea == eb && (a & 0x7FFFFFu) < (b & 0x7FFFFFu))) {
++            uint32_t t = a; a = b; b = t;
++            t = ea; ea = eb; eb = t;
++        }
++        d = (int)(ea - eb);
++        x = (uint64_t)((a & 0x7FFFFFu) | 0x800000u) << d;
++        y = (uint64_t)((b & 0x7FFFFFu) | 0x800000u);
++        sign = a & 0x80000000u;
++        sum = ((a ^ b) & 0x80000000u) ? x - y : x + y;
++        if (sum != 0) {
++            top = 63u - (uint32_t)__builtin_clzll(sum);
++            er = eb + top - 23u;
++            if (er - 1u < 254u) {
++                m = top >= 23u ? (uint32_t)(sum >> (top - 23u)) : (uint32_t)sum << (23u - top);
++                return sign | er << 23 | (m & 0x7FFFFFu);
++            }
++        }
++    }
++    return add_slow(a, b);
++}
++static inline __attribute__((always_inline, unused)) uint32_t mul_fast(uint32_t a, uint32_t b) {
++    uint32_t ea = EXP(a), eb = EXP(b);
++    if (__builtin_expect(ea - 1u < 254u && eb - 1u < 254u, 1)) {
++        uint64_t m = (uint64_t)MANT(a) * MANT(b);
++        uint32_t top = (uint32_t)(m >> 47);
++        uint32_t er = ea + eb - 127u + top;
++        if (er - 1u < 254u) {
++            return ((a ^ b) & SIGN) | (er << 23) | ((uint32_t)(m >> (23 + top)) & 0x7FFFFFu);
++        }
++    }
++    return mul_slow(a, b);
++}
++static inline uint32_t add_core(uint32_t a, uint32_t b, int nearest) {
++    return nearest ? add_core_long(a, b, nearest) : add_fast(a, b);
++}
++static inline uint32_t mul_core(uint32_t a, uint32_t b, int nearest) {
++    return nearest ? mul_core_long(a, b, nearest) : mul_fast(a, b);
++}
++#else
+ static inline uint32_t add_core(uint32_t a, uint32_t b, int nearest) {
+     return nearest ? add_core_long(a, b, nearest) : Port_FastAdd(a, b);
+ }
+ static inline uint32_t mul_core(uint32_t a, uint32_t b, int nearest) {
+     return nearest ? mul_core_long(a, b, nearest) : Port_FastMul(a, b);
+ }
++#endif
+ #define add_core add_core_long
+ #define mul_core mul_core_long
+ #endif

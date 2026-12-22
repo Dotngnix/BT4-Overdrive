@@ -1,0 +1,255 @@
+WiiU-PORT-LAB: gs_core: a list's big blocks copied on core 0 while the game goes on (BT4_FREEZE_ASYNC, on; BT4_FREEZE_ASYNC_CHECK)
+
+--- a/port/src/gs/gs_core.c
++++ b/port/src/gs/gs_core.c
+@@ -2250,6 +2250,8 @@
+ static unsigned sPreHit, sPreMiss, sPreMade, sPreChecked, sPreBad;
+ static int sPreCheck;
+ static void *prehash_thread(void *arg);
++static void prehash_post(const uint32_t *fz, size_t used, int buf);
++static int ahead_on(void);
+ static int prehash_on(void) {
+     if (sPreOn < 0) {
+         extern int Port_ThreadCore0(void *(*fn)(void *), void *arg) __attribute__((weak));
+@@ -2267,6 +2269,138 @@
+     }
+     return on;
+ }
++/* WiiU-PORT-LAB: BT4_FREEZE_ASYNC (on unless =0): a list's big blocks (BT4_FREEZE_ASYNC_MIN bytes and more, 4096 by default) are
++   copied on core 0, by the helper above (its own locked cache and DMA), while the game goes on with its next tick, as
++   the PS2's DMA read the list while the processor went on; the small blocks (the view the fighters are drawn with
++   among them, which the game writes early in its next tick) are still copied at the hand-over. The render thread
++   waits for its list's copies before it starts the list, and the game for the last list's before it copies the next
++   one. BT4_FREEZE_ASYNC_CHECK=1: each big block hashed at the hand-over and its copy after (freeze: line). */
++typedef struct {
++    uint32_t dst, span; /* (dst: in bytes from the list copy's start) */
++    const uint8_t *src;
++    uint64_t h;
++} CpEnt;
++static CpEnt *sCp;
++static unsigned sCpN, sCpCap;
++static struct {
++    uint32_t *fz;
++    size_t used;
++    int buf, pre, valid;
++    unsigned seq, n;
++} sCpJob;
++static volatile unsigned sCpPosted, sCpDone;
++static unsigned sFzSeq[3];
++static pthread_cond_t sCpCond = PTHREAD_COND_INITIALIZER;
++static int sCpOn = -1, sCpCheck;
++static unsigned sCpChecked, sCpBad;
++static uint32_t sCpMin;
++static int fzasync_on(void) {
++    if (sCpOn < 0) {
++        const char *m = getenv("BT4_FREEZE_ASYNC_MIN");
++        sCpOn = (getenv("BT4_FREEZE_ASYNC") == NULL || atoi(getenv("BT4_FREEZE_ASYNC")) != 0) && ahead_on() &&
++                (getenv("BT4_VU_PIPE") == NULL || atoi(getenv("BT4_VU_PIPE")) == 0) && prehash_on();
++        sCpCheck = getenv("BT4_FREEZE_ASYNC_CHECK") != NULL && atoi(getenv("BT4_FREEZE_ASYNC_CHECK")) != 0;
++        sCpMin = m != NULL && atoi(m) >= 256 ? (uint32_t)atoi(m) : 4096u;
++        if (sCpOn) {
++            fprintf(stderr, "bt4: big list blocks copied on core 0 (BT4_FREEZE_ASYNC, from %u bytes)\n", (unsigned)sCpMin);
++        }
++    }
++    return sCpOn;
++}
++/* (the helper on core 0: a copy job, if one is there; 1 when one was run) */
++static int fzasync_run(void) {
++    extern int Port_DmaCopy(void *dst, const void *src, uint32_t span) __attribute__((weak));
++    extern void Port_DmaWait(void) __attribute__((weak));
++    extern uint64_t Port_Hash64(const void *src, uint32_t n) __attribute__((weak));
++    uint8_t *fz;
++    const CpEnt *e;
++    unsigned n, seq, i;
++    int pre, buf;
++    size_t used;
++    pthread_mutex_lock(&sPreLock);
++    if (!sCpJob.valid) {
++        pthread_mutex_unlock(&sPreLock);
++        return 0;
++    }
++    fz = (uint8_t *)sCpJob.fz;
++    used = sCpJob.used;
++    buf = sCpJob.buf;
++    pre = sCpJob.pre;
++    n = sCpJob.n;
++    seq = sCpJob.seq;
++    sCpJob.valid = 0;
++    pthread_mutex_unlock(&sPreLock);
++    e = sCp;
++    for (i = 0; i < n; i++) {
++        if (Port_DmaCopy == NULL || !Port_DmaCopy(fz + e[i].dst, e[i].src, e[i].span)) {
++            memcpy(fz + e[i].dst, e[i].src, e[i].span);
++        }
++    }
++    if (Port_DmaWait != NULL) {
++        Port_DmaWait();
++    }
++    if (sCpCheck) {
++        for (i = 0; i < n; i++) {
++            sCpChecked++;
++            sCpBad += Port_Hash64(fz + e[i].dst, e[i].span) != e[i].h;
++        }
++    }
++    pthread_mutex_lock(&sPreLock);
++    sCpDone = seq;
++    pthread_cond_broadcast(&sCpCond);
++    if (pre) { /* (as prehash_post) */
++        sPreJob.fz = (const uint32_t *)fz;
++        sPreJob.used = used;
++        sPreJob.buf = buf;
++        sPreJob.gen = ++sPreSerial ? sPreSerial : ++sPreSerial;
++        sPreJob.valid = 1;
++        sPreGen[buf] = sPreJob.gen;
++    }
++    pthread_mutex_unlock(&sPreLock);
++    return 1;
++}
++/* (waits until the copy job seq is done) */
++static void fzasync_wait(unsigned seq) {
++    while ((int)(sCpDone - seq) < 0) {
++        struct timespec until;
++        pthread_mutex_lock(&sPreLock);
++        clock_gettime(CLOCK_REALTIME, &until);
++        until.tv_nsec += 1000000;
++        if (until.tv_nsec >= 1000000000) {
++            until.tv_nsec -= 1000000000;
++            until.tv_sec++;
++        }
++        if ((int)(sCpDone - seq) < 0) {
++            pthread_cond_timedwait(&sCpCond, &sPreLock, &until);
++        }
++        pthread_mutex_unlock(&sPreLock);
++    }
++}
++/* (the game's thread, at the hand-over: the big blocks' copies to core 0, then the prehash (pre) from there; or the
++   prehash at once when there is nothing to copy) */
++static void fzasync_hand(uint32_t *fz, size_t used, int buf, int pre) {
++    if (sCpN == 0) {
++        if (buf >= 0 && buf <= 2) {
++            sFzSeq[buf] = sCpDone; /* (nothing to wait for) */
++        }
++        if (pre) {
++            prehash_post(fz, used, buf);
++        }
++        return;
++    }
++    pthread_mutex_lock(&sPreLock);
++    sCpJob.fz = fz;
++    sCpJob.used = used;
++    sCpJob.buf = buf;
++    sCpJob.pre = pre;
++    sCpJob.n = sCpN;
++    sCpJob.seq = ++sCpPosted;
++    sCpJob.valid = 1;
++    sFzSeq[buf] = sCpJob.seq;
++    pthread_cond_signal(&sPreCond);
++    pthread_mutex_unlock(&sPreLock);
++    sCpN = 0;
++}
+ /* (the game's thread, at a hand-over that waits) */
+ static void prehash_post(const uint32_t *fz, size_t used, int buf) {
+     if (!prehash_on() || buf < 0 || buf > 2) {
+@@ -2409,9 +2543,14 @@
+         const uint32_t *fz;
+         size_t used, at = 0;
+         pthread_mutex_lock(&sPreLock);
+-        while (!sPreJob.valid) {
++        while (!sPreJob.valid && !sCpJob.valid) {
+             pthread_cond_wait(&sPreCond, &sPreLock);
+         }
++        if (sCpJob.valid) {
++            pthread_mutex_unlock(&sPreLock);
++            fzasync_run();
++            continue;
++        }
+         fz = sPreJob.fz;
+         used = sPreJob.used;
+         memset(&w, 0, sizeof w);
+@@ -2422,6 +2561,9 @@
+         pthread_mutex_unlock(&sPreLock);
+         while (at + 8 <= used && sPreGen[w.buf] == w.gen) { /* (as run_frozen) */
+             const uint32_t *b = fz + at;
++            if (sCpJob.valid) { /* (a list's copies come first: the render thread may be waiting for them) */
++                fzasync_run();
++            }
+             uint32_t qwc = b[0], tte = b[1], off = b[6], kind = b[7];
+             size_t from, step;
+             /* Every read stays inside the copy's `used` words: the game may already be writing this copy again
+@@ -3737,6 +3879,9 @@
+         if (ahead_on()) { /* only the pending slot must be free: the list running may go on */
+             extern void GsGpu_InterpPreempt(void);
+             GsGpu_InterpPreempt();
++            if (fzasync_on()) {
++                fzasync_wait(sCpPosted); /* (the last list's copies on core 0 done) */
++            }
+             pthread_mutex_lock(&sLock);
+             while (sPendList.valid || (sJob != 0 && sJob != 2)) {
+                 pthread_cond_wait(&sDone, &sLock);
+@@ -3876,6 +4021,10 @@
+                             sPreMiss, sPreChecked, sPreBad);
+                     sPreMade = sPreHit = sPreMiss = 0;
+                 }
++                if (sCpCheck) {
++                    fprintf(stderr, "freeze: %u big blocks copied on core 0 checked, %u differed\n", sCpChecked, sCpBad);
++                    sCpChecked = sCpBad = 0;
++                }
+                 fprintf(stderr, "freeze: lists of %u KB on average, %u KB at most; %u %% of the blocks' bytes not copied again (the same data earlier in the list)\n",
+                         (unsigned)(sum * 4 / n >> 10), (unsigned)(most * 4 >> 10),
+                         (unsigned)(sDedupBytes ? sDedupSaved * 100u / sDedupBytes : 0));
+@@ -3894,7 +4043,7 @@
+                 sPendList.buf = sFzCur;
+                 sPendList.used = sFrozenUsed;
+                 sPendList.valid = 1;
+-                prehash_post(sFzAl[sFzCur], sFrozenUsed, sFzCur);
++                fzasync_hand(sFzAl[sFzCur], sFrozenUsed, sFzCur, 1);
+                 vupipe_post(sFzAl[sFzCur], sFrozenUsed, gPortResim, sPendList.behind);
+                 sPendRegFrom = sPendRegN;
+                 Port_TL(36, sPendRegN); /* (the writes queued so far come before it) */
+@@ -3909,9 +4058,8 @@
+                 extern int Port_PaceBehindUs(void); /* plat_stub.c */
+                 vupipe_post(sFrozen, sFrozenUsed, gPortResim, Port_PaceBehindUs());
+             }
+-            if (prehash_now()) { /* (also a list the render thread starts at once; BT4_PREHASH=1: only those that wait) */
+-                prehash_post(sFrozen, sFrozenUsed, sFzCur);
+-            }
++            /* (also a list the render thread starts at once; BT4_PREHASH=1: only those that wait) */
++            fzasync_hand(sFrozen, sFrozenUsed, sFzCur, prehash_now());
+         }
+         render_post(2, tadr, tte);
+     }
+@@ -4037,6 +4185,24 @@
+     }
+     o[6] = lead;
+     o[7] = 0;
++    if (n >= sCpMin && sCpOn > 0) { /* (BT4_FREEZE_ASYNC: copied on core 0) */
++        extern uint64_t Port_Hash64(const void *src, uint32_t n) __attribute__((weak));
++        if (sCpN == sCpCap) {
++            CpEnt *g = realloc(sCp, (sCpCap ? sCpCap * 2 : 256) * sizeof(CpEnt));
++            if (g == NULL) {
++                abort();
++            }
++            sCp = g;
++            sCpCap = sCpCap ? sCpCap * 2 : 256;
++        }
++        sCp[sCpN].dst = (uint32_t)(sFrozenUsed + 8) * 4u;
++        sCp[sCpN].span = span;
++        sCp[sCpN].src = (const uint8_t *)data - lead;
++        sCp[sCpN].h = sCpCheck ? Port_Hash64((const uint8_t *)data - lead, span) : 0;
++        sCpN++;
++        sFrozenUsed += need;
++        return;
++    }
+     if (Port_DmaCopy == NULL || !Port_DmaCopy(o + 8, (const uint8_t *)data - lead, span)) {
+         memcpy((uint8_t *)(o + 8) + lead, data, n);
+     }
+@@ -4054,6 +4220,9 @@
+             gPortProfGate = GS_NO_PICTURE ? 2 : 1;
+         }
+     }
++    if (sCpOn > 0 && sRunFz != NULL && sRunBuf >= 0 && sRunBuf <= 2) {
++        fzasync_wait(sFzSeq[sRunBuf]); /* (its big blocks' copies on core 0) */
++    }
+     sListWalk = 1;
+     const uint32_t *fz = sRunFz != NULL ? sRunFz : sFrozen;
+     size_t used = sRunFz != NULL ? sRunUsed : sFrozenUsed;

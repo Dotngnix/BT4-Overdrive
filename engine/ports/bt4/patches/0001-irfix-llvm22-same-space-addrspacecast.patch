@@ -1,0 +1,47 @@
+diff --git a/port/tools/irfix.py b/port/tools/irfix.py
+index edc0063..459f989 100644
+--- a/port/tools/irfix.py
++++ b/port/tools/irfix.py
+@@ -40,6 +40,33 @@ BITCAST = re.compile(r'^(\s*%[\w.$-]+ = )bitcast (ptr(?: addrspace\(271\))? \S+)
+ GLOBAL = re.compile(r'^@[^=]+ = .*\b(global|constant)\b')
+ TYPEDEF = re.compile(r'^%[^=]+ = type ')
+ 
++SAME_CAST = re.compile(r'^(\s*%[\w.$-]+ = )addrspacecast ptr (\S+) to ptr(?=,|$)', re.M)
++
++def same_space_casts(text):
++    """WiiU-PORT-LAB (LLVM 22): an addrspacecast from an ordinary pointer to an ordinary pointer is invalid IR;
++    it is the identity, so instructions become a zero GEP and constant expressions their operand."""
++    text = SAME_CAST.sub(r"\1getelementptr i8, ptr \2, i64 0", text)
++    key = "addrspacecast (ptr "
++    out, pos = [], 0
++    while True:
++        k = text.find(key, pos)
++        if k < 0:
++            break
++        j, depth = k + len(key), 0
++        if text.startswith("addrspace(", j):
++            out.append(text[pos:j]); pos = j; continue
++        while j < len(text) and not (depth == 0 and text.startswith(" to ", j)):
++            depth += text[j] == "("
++            depth -= text[j] == ")"
++            j += 1
++        tail = text[j + 4:]
++        if tail.startswith("ptr)") and not tail.startswith("ptr) addrspace"):
++            out.append(text[pos:k] + text[k + len(key):j])  # the type "ptr " precedes the cast
++            pos = j + 4 + len("ptr)")
++        else:
++            out.append(text[pos:j]); pos = j
++    return "".join(out) + text[pos:]
++
+ def fix(text):
+     out, n, declared, need = [], 0, set(), {}
+     for line in text.split("\n"):
+@@ -105,7 +132,7 @@ def fix(text):
+     for name, (kind, ptrs, size) in need.items():
+         if name not in declared:
+             extra.append(f"declare void {name}(ptr, {'ptr' if kind != 'set' else 'i8'}, {size}, i1)")
+-    text = "\n".join(out)
++    text = same_space_casts("\n".join(out))
+     if extra:
+         text += "\n" + "\n".join(extra) + "\n"
+     return text, n

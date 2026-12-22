@@ -1,0 +1,58 @@
+WiiU-PORT-LAB: Render thread: idle state for the Wii U's park, no wait for it at exit when parked
+
+--- a/port/src/gs/gs_core.c
++++ b/port/src/gs/gs_core.c
+@@ -2038,9 +2038,15 @@
+ 
+ static void *render_thread(void *arg) {
+     extern void PortInput_Pump(void); /* gs_input.c */
++    /* WiiU-PORT-LAB: wiiu/gx2_rt.c: the thread waits for a list, nothing of the GPU's in hand (an exit or HOME need
++       not wait for it to reach a park point: the game may send no list meanwhile) */
++    extern void Port_RenderIdle(int idle) __attribute__((weak));
+     (void)arg;
+     pthread_mutex_lock(&sLock);
+     for (;;) {
++        if (Port_RenderIdle != NULL) {
++            Port_RenderIdle(1);
++        }
+         while (sJob == 0 && !sStopping) {
+             /* waiting for the game's next list: the window's events every millisecond (the window is this thread's) */
+             struct timespec until;
+@@ -2057,7 +2063,13 @@
+                 PortInput_Pump();
+                 if (present) {
+                     extern void Gs_HoldFrame(void);
++                    if (Port_RenderIdle != NULL) {
++                        Port_RenderIdle(0); /* (it draws) */
++                    }
+                     Gs_HoldFrame(); /* the window and GL context stay on their owning thread */
++                    if (Port_RenderIdle != NULL) {
++                        Port_RenderIdle(1);
++                    }
+                 }
+                 pthread_mutex_lock(&sLock);
+                 if (present) {
+@@ -2069,6 +2081,9 @@
+                 continue;
+             }
+         }
++        if (Port_RenderIdle != NULL) {
++            Port_RenderIdle(0);
++        }
+         if (sStopping && sJob == 0) {
+             pthread_mutex_unlock(&sLock);
+             return NULL;
+@@ -2131,9 +2146,13 @@
+    its loop and is waited for, so that nothing it uses (the window, the device) is taken down under it. From the
+    render thread itself (Esc in the window, the settings window's Quit) there is nothing to wait for. */
+ static void render_stop(void) {
++    extern int Port_RenderParked(void) __attribute__((weak)); /* WiiU-PORT-LAB: wiiu/wiiu_main.c */
+     if (!sThreaded || pthread_equal(pthread_self(), sThread)) {
+         return;
+     }
++    if (Port_RenderParked != NULL && Port_RenderParked()) {
++        return; /* (stopped for an exit on the Wii U: it will not finish its list, and the program ends with it) */
++    }
+     render_wait();
+     pthread_mutex_lock(&sLock);
+     sStopping = 1;

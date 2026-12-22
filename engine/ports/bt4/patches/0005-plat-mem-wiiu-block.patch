@@ -1,0 +1,92 @@
+--- a/port/src/plat_mem.c	2026-12-07 10:47:25.255933773 -0300
++++ b/port/src/plat_mem.c	2026-12-07 10:50:28.341728153 -0300
+@@ -275,6 +275,25 @@
+     return sResult;
+ }
+ 
++#elif defined(__WIIU__)
++/* ------------------------------------------------------------------------------------- Wii U (WiiU-PORT-LAB)
++   Cafe OS has no mmap. Before any constructor, WiiU-PORT-LAB's ports/bt4/wiiu/wiiu_main.c takes one zeroed block for
++   the game addresses [WPL_WIIU_GAME_LO, WPL_WIIU_GAME_HI) and points the address window at it (wpl-le -wpl-window:
++   game address A is host address wpl_window + A). The heap, the hardware and GS registers and the port's region
++   (LOW_ARENA_BASE) are in it; map() only checks that. The scratchpad (0x70000000) is not mapped. */
++#include <unistd.h>
++
++static void map(uint32_t addr, uint32_t size, const char *what) {
++    if (addr < WPL_WIIU_GAME_LO || addr > WPL_WIIU_GAME_HI || size > WPL_WIIU_GAME_HI - addr) {
++        fprintf(stderr, "bt3: %s at 0x%08X is outside the Wii U block\n", what, addr);
++        exit(2);
++    }
++}
++
++static void map_heap(void) {
++    map(HEAP_BASE, HEAP_END - HEAP_BASE, "the game heap");
++}
++
+ #else
+ /* -------------------------------------------------------------------------------------------------------- Linux */
+ #include <sys/mman.h>
+@@ -488,7 +507,11 @@
+             data_fail("damaged file (list of the game's data)", NULL);
+         }
+         from = src[r[1]] + r[2];
++#ifdef __WIIU__ /* (WiiU-PORT-LAB: the RPX is relocated at load; the list holds offsets from __wpl_dat_base) */
++        { extern void *wpl_wiiu_dat_target(uint32_t off); memcpy(wpl_wiiu_dat_target(r[0]), from, r[3]); }
++#else
+         memcpy(Port_Ptr(r[0]), from, r[3]);
++#endif
+         for (k = 0; k < r[3]; k++) {
+             hash = (hash ^ from[k]) * 0x100000001B3ull;
+         }
+@@ -512,8 +535,13 @@
+ 
+ #if PORT_LOW_REGION
+ /* (between the GS registers at 0x12000000 and the program at 0x20000000: see the note at STACK_BASE) */
++#ifdef __WIIU__ /* (WiiU-PORT-LAB: inside the one block, between the heap and the hardware registers) */
++#define LOW_ARENA_BASE 0x02000000u
++#define LOW_ARENA_SIZE 0x0E000000u
++#else
+ #define LOW_ARENA_BASE 0x13000000u
+ #define LOW_ARENA_SIZE 0x0C000000u /* address space only: pages are taken as they are first used */
++#endif
+ enum { LOW_SIZES = 256 };
+ PORT_HOST static uint8_t *sLowArena = NULL; /* where the region is: fixed once it is taken, not game state */
+ static uint8_t *sLowNext;
+@@ -641,7 +669,9 @@
+     map_heap();
+     map(0x10000000u, 0x10000, "the hardware registers");
+     map(0x12000000u, 0x2000, "the GS registers");
++#ifndef __WIIU__ /* (WiiU-PORT-LAB: outside the Wii U block; only save states read it) */
+     map(0x70000000u, 0x4000, "the scratchpad");
++#endif
+     gPortStage = "memory ready, before the program's main";
+ }
+ 
+@@ -685,6 +715,9 @@
+             fprintf(stderr, "bt3: the window has no room for the port's own blocks\n");
+             exit(2);
+         }
++#elif defined(__WIIU__)
++        map(LOW_ARENA_BASE, LOW_ARENA_SIZE, "the port's own blocks");
++        sLowArena = (uint8_t *)Port_Ptr(LOW_ARENA_BASE);
+ #else
+         sLowArena = mmap((void *)(uintptr_t)LOW_ARENA_BASE, LOW_ARENA_SIZE, PROT_READ | PROT_WRITE,
+                          MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED_NOREPLACE, -1, 0);
+--- a/port/src/gs/state.c
++++ b/port/src/gs/state.c
+@@ -106,7 +106,15 @@ static void regions_init(void) {
+     sRegion[sRegions].n = heapSize;
+     sRegion[sRegions].what = "heap";
+     sRegions++;
++#ifdef __WIIU__ /* WiiU-PORT-LAB: the scratchpad is not mapped on the Wii U (plat_mem.c) and the game's C code does not
++                  use it; a zeroed stand-in keeps the checksum equal to the other builds' */
++    {
++        static const uint8_t kNoScratchpad[0x4000];
++        sRegion[sRegions].p = kNoScratchpad;
++    }
++#else
+     sRegion[sRegions].p = (const uint8_t *)Port_Ptr(0x70000000u);
++#endif
+     sRegion[sRegions].n = 0x4000;
+     sRegion[sRegions].what = "scratchpad";
+     sRegions++;

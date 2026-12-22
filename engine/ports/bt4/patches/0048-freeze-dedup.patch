@@ -1,0 +1,111 @@
+WiiU-PORT-LAB: The list copy: data already copied earlier in the same list (same address and size) not copied again
+
+--- a/port/src/gs/gs_core.c
++++ b/port/src/gs/gs_core.c
+@@ -2152,6 +2152,11 @@
+ void Port_GsGifChannel(uint32_t addr, uint32_t qwc, int chain);
+ static void walk_chain(uint32_t tadr, int tte, void (*block)(const uint32_t *tag, const uint32_t *data, uint32_t qwc, int tte));
+ static void freeze_block(const uint32_t *tag, const uint32_t *data, uint32_t qwc, int tte);
++/* (freeze_block's look-up of data already copied in this list: see there) */
++#define DEDUP_SLOTS 8192u
++static struct { const uint32_t *data; uint32_t qwc, gen, off; } sDedup[DEDUP_SLOTS];
++static uint32_t sDedupGen = 1;
++static uint64_t sDedupSaved, sDedupBytes;
+ static size_t sFrozenUsed; /* (the copy of a frame's list for the render thread: freeze_block) */
+ static uint32_t *sFrozen, *sFrozenRaw; /* (the copy being written: see freeze_block below) */
+ static size_t sFrozenSize;
+@@ -3040,6 +3045,10 @@
+             sFrozenSize = sFzSize[sFzCur];
+         }
+         sFrozenUsed = 0;
++        if (++sDedupGen == 0) { /* (a new list: the look-up table's entries of the last one no longer count) */
++            memset(sDedup, 0, sizeof sDedup);
++            sDedupGen = 1;
++        }
+         walk_chain(tadr, tte, freeze_block);
+         if (ahead_on()) {
+             sFzAl[sFzCur] = sFrozen;
+@@ -3058,7 +3067,10 @@
+             most = sFrozenUsed > most ? sFrozenUsed : most;
+             sum += sFrozenUsed;
+             if (++n == 300) {
+-                fprintf(stderr, "freeze: lists of %u KB on average, %u KB at most\n", (unsigned)(sum * 4 / n >> 10), (unsigned)(most * 4 >> 10));
++                fprintf(stderr, "freeze: lists of %u KB on average, %u KB at most; %u %% of the blocks' bytes not copied again (the same data earlier in the list)\n",
++                        (unsigned)(sum * 4 / n >> 10), (unsigned)(most * 4 >> 10),
++                        (unsigned)(sDedupBytes ? sDedupSaved * 100u / sDedupBytes : 0));
++                sDedupSaved = sDedupBytes = 0;
+                 n = 0, sum = 0, most = 0;
+             }
+         }
+@@ -3124,11 +3136,38 @@
+     return min;
+ }
+ 
++/* WiiU-PORT-LAB: a block whose data (the same address and size) was copied earlier in the same list is not copied
++   again: its record points at the earlier copy (o[7] = 2, o[6] the copy's offset in the list, in words). The copy
++   was made at the same moment, so it is the same data. BT4_FREEZE_DEDUP=0: every block copied. */
++static int dedup_on(void) {
++    static int on = -1;
++    if (on < 0) {
++        on = getenv("BT4_FREEZE_DEDUP") == NULL || atoi(getenv("BT4_FREEZE_DEDUP")) != 0;
++    }
++    return on;
++}
++
+ static void freeze_block(const uint32_t *tag, const uint32_t *data, uint32_t qwc, int tte) {
+     uint32_t n = qwc * 16, lead = (uint32_t)((uintptr_t)data & 31), span = (lead + n + 31) & ~31u;
+     int byRef = n >= freeze_min();
+     size_t need = byRef ? 8 : 8 + span / 4;
+-    uint32_t *o;
++    uint32_t *o, slot = 0;
++    int dup = 0;
++
++    sDedupBytes += n;
++    if (!byRef && n >= 256 && dedup_on()) { /* (small blocks: the look-up would cost more than the copy) */
++        slot = (uint32_t)(((uintptr_t)data >> 4) * 2654435761u) & (DEDUP_SLOTS - 1u);
++        while (sDedup[slot].gen == sDedupGen) {
++            if (sDedup[slot].data == data && sDedup[slot].qwc == qwc) {
++                dup = 1;
++                break;
++            }
++            slot = (slot + 1u) & (DEDUP_SLOTS - 1u);
++        }
++        if (dup) {
++            need = 8;
++        }
++    }
+ 
+     if (sFrozenUsed + need > sFrozenSize) {
+         size_t size = sFrozenSize ? sFrozenSize * 2 : (size_t)2 << 20;
+@@ -3159,6 +3198,19 @@
+     o[0] = qwc;
+     o[1] = (uint32_t)tte;
+     memcpy(o + 2, tag, 16);
++    if (dup) {
++        o[6] = sDedup[slot].off;
++        o[7] = 2;
++        sFrozenUsed += need;
++        sDedupSaved += n;
++        return;
++    }
++    if (n >= 256 && !byRef && dedup_on()) {
++        sDedup[slot].data = data;
++        sDedup[slot].qwc = qwc;
++        sDedup[slot].gen = sDedupGen;
++        sDedup[slot].off = (uint32_t)(sFrozenUsed + 8) * 4u + lead; /* (in bytes from the list's start: the data itself) */
++    }
+     if (byRef) {
+         o[6] = (uint32_t)(uintptr_t)data;
+         o[7] = 1;
+@@ -3183,6 +3235,11 @@
+     size_t used = sRunFz != NULL ? sRunUsed : sFrozenUsed;
+     while (at < used) {
+         const uint32_t *b = fz + at;
++        if (b[7] == 2) { /* (the same data as an earlier block of this list: its copy) */
++            chain_block(b + 2, (const uint32_t *)((const uint8_t *)fz + b[6]), b[0], (int)b[1]);
++            at += 8;
++            continue;
++        }
+         if (b[7] == 1) { /* (read where the game keeps it) */
+             chain_block(b + 2, (const uint32_t *)(uintptr_t)b[6], b[0], (int)b[1]);
+             at += 8;

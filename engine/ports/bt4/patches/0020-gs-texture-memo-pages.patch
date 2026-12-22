@@ -1,0 +1,66 @@
+WiiU-PORT-LAB: texture_get's content memo checked against its own pages' write counts
+
+--- a/port/src/gs/gs_draw.c
++++ b/port/src/gs/gs_draw.c
+@@ -1214,11 +1214,44 @@
+        GS memory (gGsVramGen): the same value, without going over every page again for each primitive; a 512 x 512
+        texture is 129 pages, and that loop was 10 % of the render thread on the Wii U in a fight's heavy scenes. */
+     {
+-        static struct { uint32_t vramGen, tbp, pages, clut, gen; } memo[64];
++        /* (and when GS memory was written since, still the same value if none of the pages the texture and its
++           palette occupy was: the sum of their write counts, which only grow. A fight writes some megabytes of
++           textures a frame, so the whole-memory generation changed between nearly every two draws and each draw
++           went over its texture's pages again: most of texture_get's time on the Wii U.) */
++        static struct { uint32_t vramGen, tbp, pages, clut, gen, sum; } memo[64];
+         uint32_t clut = bits <= 8 ? (cbp << 6 | cpsm << 1 | (bits == 8)) + 1 : 0;
+-        uint32_t slot = ((tbp * 2654435761u) ^ (clut * 40503u) ^ pages) >> 5 & 63;
+-        if (memo[slot].vramGen == gGsVramGen + 1 && memo[slot].tbp == tbp && memo[slot].pages == pages && memo[slot].clut == clut) {
++        uint32_t slot = ((tbp * 2654435761u) ^ (clut * 40503u) ^ pages) >> 5 & 63, sum = 0;
++        int same = memo[slot].tbp == tbp && memo[slot].pages == pages && memo[slot].clut == clut && memo[slot].vramGen != 0;
++        if (same && memo[slot].vramGen != gGsVramGen + 1) {
++            for (i = 0; i <= pages; i++) {
++                sum += gGsPageGen[(tbp / 32 + i) & 511];
++            }
++            if (bits <= 8) {
++                sum += gGsPageGen[(cbp / 32) & 511] * 3u + gGsPageGen[(cbp / 32 + 1) & 511] * 5u;
++            }
++            same = sum == memo[slot].sum;
++            if (same) {
++                memo[slot].vramGen = gGsVramGen + 1;
++            }
++        }
++        if (same) {
++            static int check = -1; /* BT4_TEX_MEMO_CHECK=1: each reuse checked against the pages' hash (err.txt) */
+             gen = memo[slot].gen;
++            if (check < 0) check = getenv("BT4_TEX_MEMO_CHECK") != NULL;
++            if (check && memo[slot].vramGen == gGsVramGen + 1) {
++                static unsigned n, bad;
++                uint32_t g = 0;
++                for (i = 0; i <= pages; i++) {
++                    g = (g ^ Gs_PageHash(tbp / 32 + i)) * 16777619u + i;
++                }
++                if (bits <= 8) {
++                    g = (g ^ clut_hash(cbp, cpsm, bits == 8 ? 256 : 16)) * 16777619u;
++                }
++                bad += g != gen;
++                if ((++n & 0xFFFF) == 0) {
++                    fprintf(stderr, "texture memo: %u reuses checked, %u differed\n", n, bad);
++                }
++            }
+         } else {
+             for (i = 0; i <= pages; i++) {
+                 gen = (gen ^ Gs_PageHash(tbp / 32 + i)) * 16777619u + i;
+@@ -1231,6 +1264,13 @@
+             memo[slot].pages = pages;
+             memo[slot].clut = clut;
+             memo[slot].gen = gen;
++            for (i = 0, sum = 0; i <= pages; i++) {
++                sum += gGsPageGen[(tbp / 32 + i) & 511];
++            }
++            if (bits <= 8) {
++                sum += gGsPageGen[(cbp / 32) & 511] * 3u + gGsPageGen[(cbp / 32 + 1) & 511] * 5u;
++            }
++            memo[slot].sum = sum;
+         }
+     }
+     /* Font replacements follow their settings and resolution. A new label catalog also refreshes cached Battle

@@ -1,0 +1,25 @@
+WiiU-PORT-LAB: gs_draw.c: BT3_TEX_DUMP_FROM (dump textures from a frame on) and a line when a dump file cannot be written
+
+--- a/port/src/gs/gs_draw.c
++++ b/port/src/gs/gs_draw.c
+@@ -1437,7 +1437,9 @@
+         return gsWhite;
+     }
+     if (!replaced) {
+-        if (getenv("BT3_TEX_DUMP") != NULL) { /* every texture as it is decoded, raw RGBA with a small header (looking at the game's art) */
++        static long dumpFrom = -1; /* BT3_TEX_DUMP_FROM: from this frame on (the dump stops after some files: start it late) */
++        if (dumpFrom < 0) dumpFrom = getenv("BT3_TEX_DUMP_FROM") != NULL ? atol(getenv("BT3_TEX_DUMP_FROM")) : 0;
++        if (getenv("BT3_TEX_DUMP") != NULL && (long)gGsFrame >= dumpFrom) { /* every texture as it is decoded, raw RGBA with a small header (looking at the game's art) */
+             static unsigned n;
+             char name[600];
+             FILE *df;
+@@ -1448,6 +1450,9 @@
+             if (df != NULL) {
+                 fwrite(px, 1, (size_t)rw * rh * 4, df);
+                 fclose(df);
++            } else {
++                static int told;
++                if (!told++) fprintf(stderr, "bt3: texture dump: %s could not be written\n", name);
+             }
+         }
+         sBackend->texUpload(t->tex, 0, rw, rh, GS_TEXFMT_RGBA8, px, rw * rh * 4);

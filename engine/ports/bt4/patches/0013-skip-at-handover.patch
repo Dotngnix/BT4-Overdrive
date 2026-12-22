@@ -1,0 +1,51 @@
+WiiU-PORT-LAB: Frame skipping with the render thread: the game's lateness measured on its own thread when it hands a list over (after its vblank wait, as without the thread), not on the render thread at the list's end (mid-tick: it left out a third of the fight's pictures needlessly).
+Wii U, Cemu, demo fight: 19.2 -> 27.5 fps, game speed 100 %.
+
+--- a/port/src/gs/gs_core.c
++++ b/port/src/gs/gs_core.c
+@@ -1248,6 +1248,14 @@
+ static uint64_t sJobRegData;
+ static int sJobGifChain;
+ static int sJobTte, sJobResim, sInitResult;
++/* WiiU-PORT-LAB: how far behind its grid the game was when it handed over the list being drawn (microseconds), for
++   the frame skipping (gs_draw.c skip_decide); -1 without the render thread. Measured on the game's thread at the
++   hand-over, right after its wait for the vertical blank: the point where it is measured without the thread. Read
++   on the render thread at the end of the list instead, it caught the game in the middle of its next tick, past the
++   first of the two blanks a fight's tick lasts, and a third of the fight's pictures were left out though the render
++   thread had time for them. */
++static int sJobBehind;
++int gGsListBehindUs = -1;
+ static int sStopping; /* the program is ending: the render thread leaves its loop (render_stop) */
+ static int sNetworkWaiting; /* atomic: present the completed picture while simulation needs network input */
+ static int sListDone; /* the list being run has been drawn and its first picture shown (Smooth motion's others may follow) */
+@@ -1367,6 +1375,7 @@
+             uint32_t tadr = sJobTadr;
+             int tte = sJobTte;
+             gGsResim = sJobResim;
++            gGsListBehindUs = sJobBehind;
+             pthread_mutex_unlock(&sLock);
+             {
+                 extern void GsGpu_InterpHurry(int on);
+@@ -1513,6 +1522,10 @@
+     sJobTadr = tadr;
+     sJobTte = tte;
+     sJobResim = gPortResim;
++    {
++        extern int Port_PaceBehindUs(void); /* plat_stub.c */
++        sJobBehind = Port_PaceBehindUs();
++    }
+     pthread_cond_signal(&sWake);
+     pthread_mutex_unlock(&sLock);
+ }
+--- a/port/src/gs/gs_draw.c
++++ b/port/src/gs/gs_draw.c
+@@ -6001,7 +6001,8 @@
+     extern volatile int gPortNetWindowClose;   /* (any picture the settings or online window waits for is shown) */
+     extern int gPortOverlayOpen;
+     extern int Port_TagCatchup(void);
+-    int behind = Port_PaceBehindUs();
++    extern int gGsListBehindUs; /* gs_core.c: measured at the hand-over, with the render thread */
++    int behind = gGsListBehindUs >= 0 ? gGsListBehindUs : Port_PaceBehindUs();
+     int skip = GsDraw_FrameSkip() && getenv("BT3_UNCAPPED") == NULL && getenv("BT3_SHOT") == NULL && !gPortOverlayOpen &&
+                behind > (int)(Port_BlankNs() / 1000ull) && sSkipRun < 4;
+ 

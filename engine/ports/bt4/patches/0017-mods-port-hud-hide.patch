@@ -1,0 +1,16 @@
+WiiU-PORT-LAB: mods.c: gPortHudHide, pieces of the game's HUD hidden by the port itself (the Wii U's renderer)
+
+--- a/port/src/gs/mods.c
++++ b/port/src/gs/mods.c
+@@ -348,7 +348,10 @@
+ static int sImgCount;
+ static volatile unsigned sImgGen = 1;
+ 
+-int Mods_HudHidden(void) { return sHide; }
++/* WiiU-PORT-LAB: pieces of the game's HUD hidden by the port itself (same bits), set by the Wii U's renderer
++   (ports/bt4/wiiu/gs_gx2.c, BT4_HUD_HIDE) */
++int gPortHudHide;
++int Mods_HudHidden(void) { return sHide | gPortHudHide; }
+ /* bt3.look: built during a blank's scripts like the shapes, the last blank's kept for the renderer (game's thread) */
+ static const ModsLook kLookNone = {0, 0, 0, 0, 0, 0, 0xFFECD6FFu};
+ static ModsLook sLookBuild = {0, 0, 0, 0, 0, 0, 0xFFECD6FFu}, sLook = {0, 0, 0, 0, 0, 0, 0xFFECD6FFu};

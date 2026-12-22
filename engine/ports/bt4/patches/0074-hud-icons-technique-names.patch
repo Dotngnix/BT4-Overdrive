@@ -1,0 +1,50 @@
+WiiU-PORT-LAB: Wii U modern HUD: status icons drawn in the gauge scope, technique names in a placement group of their own
+The status icons (gHudGauge->grp[9]: Kaioken, ki defence...) are marked as gauge HUD so the Wii U's sharp overlay draws them; the technique names (HudCombo_DrawText) go in HUD_PLACE_CAPTION, so the port moves them whole below the modern HUD's counters (Port_HudGetOffset).
+
+--- a/src/battle/hud_b.c
++++ b/src/battle/hud_b.c
+@@ -1054,6 +1054,15 @@
+ /* Draw callback of the plain nodes: every sprite of the node. */
+ void HudGauge_DrawSprites(HudBGroup *node) {
+     u32 i;
++#ifdef PORT
++    /* WiiU-PORT-LAB: the status icons (node 9: attack / defence / ki modifiers, e.g. Kaioken's) stay in the picture
++       when a HUD drawn by the port hides the game's gauges (the gauge scope, port/src/gs/gs_draw.c): the scope is
++       closed around them and opened again after. The modern HUD has no icons of its own. */
++    s32 icons = node == &gHudGauge->grp[9];
++    if (icons) {
++        Port_GsMarker(0x73);
++    }
++#endif
+ 
+     for (i = 0; i < node->sprCount; i++) {
+ #ifdef PORT
+@@ -1064,6 +1073,11 @@
+ #endif
+         HudSprite_Draw(node->sprList[i], gHudGauge->res, 0);
+     }
++#ifdef PORT
++    if (icons) {
++        Port_GsMarker(0x72);
++    }
++#endif
+ }
+ 
+ /* Selects the side shown by the next update / draw of the tree; side 1 is mirrored. */
+--- a/src/battle/hud_c_b.c
++++ b/src/battle/hud_c_b.c
+@@ -770,7 +770,14 @@
+                     x=120;y=111+side*19;align=0;Port_GsMarker(PORT_2D_LEFT);
+                 }
+ #endif
++#ifdef PORT
++                /* WiiU-PORT-LAB: the technique names as a placement group of their own (the captions'), so a HUD drawn
++                   by the port can move them whole (Port_HudGetOffset moves the drawn letters; moving y before the
++                   layout scattered them): under the faces they lay behind the Wii U's modern HUD's counters */
++                HudPlaceDraw(HUD_PLACE_CAPTION, BtlText_DrawEntryName(x,y,gHudCombo->text[side],align,alpha));
++#else
+                 HudPlaceDraw(HUD_PLACE_COMBO_1+side, BtlText_DrawEntryName(x,y,gHudCombo->text[side],align,alpha));
++#endif
+             }
+         }
+     }

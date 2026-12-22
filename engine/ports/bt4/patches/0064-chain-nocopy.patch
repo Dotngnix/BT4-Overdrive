@@ -1,0 +1,134 @@
+WiiU-PORT-LAB: bt4 wiiu: model chains with an unchanged fingerprint are not copied at the hand-over
+Only the calls of Vu1Pkt_CallProg0/1/2/4 (by size and BASE); the prehash walk passes such blocks over.
+Demo pairing 1: list copy 3.6 -> 2.4 ms a frame, ~21.7 -> ~22.8 pictures/s; BT4_CHAIN_CHECK=1: 0 differed.
+
+--- a/port/src/gs/gs_core.c
++++ b/port/src/gs/gs_core.c
+@@ -2176,6 +2176,7 @@
+ static struct { const uint32_t *data; uint32_t qwc, gen, off; } sDedup[DEDUP_SLOTS];
+ static uint32_t sDedupGen = 1;
+ static uint64_t sDedupSaved, sDedupBytes;
++static uint32_t sFzChainLeft; /* (blocks of the chain being frozen still to come: not copied; freeze_block) */
+ static size_t sFrozenUsed; /* (the copy of a frame's list for the render thread: freeze_block) */
+ static uint32_t *sFrozen, *sFrozenRaw; /* (the copy being written: see freeze_block below) */
+ static size_t sFrozenSize;
+@@ -2571,7 +2572,12 @@
+             /* Every read stays inside the copy's `used` words: the game may already be writing this copy again
+                (its job then out of date, sPreGen), and a header read then is anything. What is hashed then is never
+                looked up (the job's number). */
+-            if (kind == 1 || (kind != 0 && kind != 2) || qwc > 0x100000u) { /* (kind 1: the game's own memory) */
++            if (kind == 1 && qwc <= 0x100000u) { /* (the game's own memory: a model's chain not copied, freeze_block; its
++                                                    unpacks upload no image: passed over) */
++                at += 8;
++                continue;
++            }
++            if (kind == 1 || (kind != 0 && kind != 2) || qwc > 0x100000u) {
+                 break;
+             }
+             if (kind == 2) {
+@@ -3996,6 +4002,7 @@
+             sFrozenSize = sFzSize[sFzCur];
+         }
+         sFrozenUsed = 0;
++        sFzChainLeft = 0;
+         if (++sDedupGen == 0) { /* (a new list: the look-up table's entries of the last one no longer count) */
+             memset(sDedup, 0, sizeof sDedup);
+             sDedupGen = 1;
+@@ -4115,9 +4122,86 @@
+     return on;
+ }
+ 
++/* WiiU-PORT-LAB: with the chain cache (gs_vu1.c, cc_call below), a called chain whose fingerprint in the game's memory
++   (its tags and three quadwords of each block, as cc_scan) is the one it had the last time a list called it is not
++   copied: its blocks are recorded as read where the game keeps them (o[7] = 1). The render thread replays it from its
++   recording, reading only the fingerprint there; when it has none, it walks the game's own bytes, which are a model's
++   and do not change while it is loaded. ~2 MB of the ~3.7 MB a list of the demo fight copied. BT4_CHAIN_NOCOPY=0: all
++   copied as before. */
++static int cc_on(void);
++static struct { uint32_t addr; uint64_t fp; } sFzFp[4096];
++static unsigned sFzNoCopy, sFzNoCopyQw;
++static int nocopy_on(void) {
++    static int on = -1;
++    if (on < 0) {
++        on = cc_on() && (getenv("BT4_CHAIN_NOCOPY") == NULL || atoi(getenv("BT4_CHAIN_NOCOPY")) != 0);
++    }
++    return on;
++}
++/* (the chain at addr in the game's memory: the number of blocks to its RET when it has the fingerprint it had the last
++   time, else 0) */
++static uint32_t fz_chain_static(uint32_t addr) {
++    uint64_t h = 0xCBF29CE484222325ull;
++    uint32_t a = addr, k, slot, i;
++    for (k = 0; k < 64; k++) {
++        const uint32_t *t = (const uint32_t *)Port_Ptr(a), *d;
++        uint32_t id = (t[0] >> 28) & 7, q = t[0] & 0xFFFF, j;
++        int end = 0;
++        switch (id) {
++        case 1: d = t + 4; a += 16 + q * 16; break;
++        case 2: d = t + 4; a = t[1]; break;
++        case 3: case 4: d = (const uint32_t *)Port_Ptr(t[1]); a += 16; break;
++        case 6: d = t + 4; end = 1; break;
++        default: return 0; /* (REFE, CALL, END: not a chain the cache takes) */
++        }
++        for (j = 0; j < 4; j++) {
++            h = (h ^ t[j]) * 0x100000001B3ull;
++        }
++        if (q != 0) {
++            const uint32_t *l[3] = {d, d + (q / 2) * 4, d + (q - 1) * 4};
++            for (i = 0; i < 3; i++) {
++                for (j = 0; j < 4; j++) {
++                    h = (h ^ l[i][j]) * 0x100000001B3ull;
++                    h ^= h >> 29;
++                }
++            }
++        }
++        if (end) {
++            slot = ((addr >> 4) * 2654435761u) & 4095u;
++            for (i = 0; i < 8; i++) {
++                uint32_t sl = (slot + i) & 4095u;
++                if (sFzFp[sl].addr == addr || sFzFp[sl].addr == 0) {
++                    int same = sFzFp[sl].addr == addr && sFzFp[sl].fp == h;
++                    sFzFp[sl].addr = addr;
++                    sFzFp[sl].fp = h;
++                    return same ? k + 1 : 0;
++                }
++            }
++            sFzFp[slot].addr = addr; /* (full: taken over) */
++            sFzFp[slot].fp = h;
++            return 0;
++        }
++    }
++    return 0;
++}
++
+ static void freeze_block(const uint32_t *tag, const uint32_t *data, uint32_t qwc, int tte) {
+     uint32_t n = qwc * 16, lead = (uint32_t)((uintptr_t)data & 31), span = (lead + n + 31) & ~31u;
+     int byRef = n >= freeze_min();
++    if (sFzChainLeft != 0) {
++        sFzChainLeft--;
++        byRef = 1;
++        sFzNoCopyQw += qwc;
++    } else if (((tag[0] >> 28) & 7) == 5 && nocopy_on() &&
++               /* (only the calls of src/sys/vu1_packet.c's Vu1Pkt_CallProg0 / 1 / 2 / 4, known by their size and the
++                  BASE at its place: those call a model's or the stage's own data. Other calls go to lists the game
++                  writes again each frame, some in two buffers in turn (the ground shadow's), whose fingerprint can
++                  come out the same while the bytes between differ: read later in place, they were garbage.) */
++               ((qwc == 0x23 && data[0x89] == 0x03000022u) || (qwc == 0x0C && data[0x2D] == 0x03000013u) ||
++                (qwc == 0x01 && data[1] == 0x0300008Du))) {
++        sFzChainLeft = fz_chain_static(tag[1]); /* (the blocks after this one; this one, the call's constants, copied) */
++        sFzNoCopy += sFzChainLeft != 0;
++    }
+     size_t need = byRef ? 8 : 8 + span / 4;
+     uint32_t *o, slot = 0;
+     int dup = 0;
+@@ -4490,6 +4574,10 @@
+         if (cc_check()) {
+             fprintf(stderr, "; check: %u differed\n", sCcCheckBad);
+         }
++        if (nocopy_on()) {
++            fprintf(stderr, "chain cache: %u chains (%u KB) a list not copied at the hand-over\n", sFzNoCopy / 60, sFzNoCopyQw / 60 / 64);
++            sFzNoCopy = sFzNoCopyQw = 0;
++        }
+         sCcHit = sCcRecs = sCcRecBad = sCcFpBad = sCcStale = sCcSkipQw = 0;
+     }
+ }

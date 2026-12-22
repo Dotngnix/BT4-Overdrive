@@ -1,0 +1,133 @@
+WiiU-PORT-LAB: gs_core: the prehash walk kept inside its list copy (a header read while the game rewrites the copy crashed the console once); gs_vu1: call_inner reads its debug switches once
+
+--- a/port/src/gs/gs_core.c
++++ b/port/src/gs/gs_core.c
+@@ -2403,18 +2403,34 @@
+         w.cl = w.wl = 4;
+         sPreJob.valid = 0;
+         pthread_mutex_unlock(&sPreLock);
+-        while (at < used && sPreGen[w.buf] == w.gen) { /* (as run_frozen) */
++        while (at + 8 <= used && sPreGen[w.buf] == w.gen) { /* (as run_frozen) */
+             const uint32_t *b = fz + at;
+-            const uint32_t *data;
+-            if (b[7] == 1) { /* (data where the game keeps it: may change; the walk stops) */
++            uint32_t qwc = b[0], tte = b[1], off = b[6], kind = b[7];
++            size_t from, step;
++            /* Every read stays inside the copy's `used` words: the game may already be writing this copy again
++               (its job then out of date, sPreGen), and a header read then is anything. What is hashed then is never
++               looked up (the job's number). */
++            if (kind == 1 || (kind != 0 && kind != 2) || qwc > 0x100000u) { /* (kind 1: the game's own memory) */
+                 break;
+             }
+-            data = b[7] == 2 ? (const uint32_t *)((const uint8_t *)fz + b[6]) : (const uint32_t *)((const uint8_t *)(b + 8) + b[6]);
+-            if (b[1]) {
++            if (kind == 2) {
++                from = off / 4;
++                step = 8;
++                if ((off & 3) != 0 || from > used || (size_t)qwc * 4 > used - from) {
++                    break;
++                }
++            } else {
++                from = at + 8 + off / 4;
++                step = 8 + (size_t)((off + qwc * 16 + 31) & ~31u) / 4;
++                if ((off & 3) != 0 || off >= 32 || step > used - at) {
++                    break;
++                }
++            }
++            if (tte) {
+                 prehash_vif(&w, b + 4, 2);
+             }
+-            prehash_vif(&w, data, b[0] * 4);
+-            at += b[7] == 2 ? 8 : 8 + (size_t)((b[6] + b[0] * 16 + 31) & ~31u) / 4;
++            prehash_vif(&w, fz + from, qwc * 4);
++            at += step;
+         }
+     }
+     return NULL;
+--- a/port/src/gs/gs_vu1.c
++++ b/port/src/gs/gs_vu1.c
+@@ -759,6 +759,12 @@
+ 
+ /* MSCAL / MSCALF (addr = instruction address) or MSCNT (addr < 0: continue where the last run stopped). */
+ static void call_inner(int addr) {
++    static int interp = -1, dump = -1, calls = -1;
++    if (interp < 0) { /* (read once: getenv walks the whole environment, and this runs for every batch) */
++        interp = getenv("BT3_VU_INTERP") != NULL;
++        dump = getenv("BT3_VU_DUMP") != NULL ? atoi(getenv("BT3_VU_DUMP")) : -2;
++        calls = getenv("BT3_VU_CALLS") != NULL;
++    }
+     if (!GS_NO_PICTURE) {
+         GsVu1_LazyFlush();
+     }
+@@ -778,7 +784,7 @@
+            by the rest of the list, which is still walked. */
+         return;
+     }
+-    if (getenv("BT3_VU_DUMP") != NULL && (int)gGsFrame == atoi(getenv("BT3_VU_DUMP")) && sProgSize == 127) {
++    if (dump != -2 && (int)gGsFrame == dump && sProgSize == 127) {
+         static int shown;
+         if (shown < 3 && addr < 0) {
+             uint32_t q, w[4];
+@@ -795,7 +801,7 @@
+             }
+         }
+     }
+-    if (getenv("BT3_VU_CALLS") != NULL) { /* which entry addresses each program is called with (-1 = MSCNT) */
++    if (calls) { /* which entry addresses each program is called with (-1 = MSCNT) */
+         static struct { unsigned size; int addr; unsigned n; } seen[64];
+         static unsigned total;
+         int k;
+@@ -810,7 +816,7 @@
+             }
+         }
+     }
+-    if (sProgSize == 399 && GsGpu_Enabled() && getenv("BT3_VU_INTERP") == NULL) {
++    if (sProgSize == 399 && GsGpu_Enabled() && !interp) {
+         if (addr >= 0) {          /* MSCALF 0: constants only */
+             sP4Batches = 0;
+             sHle++;
+@@ -828,7 +834,7 @@
+         run(0);
+         vu.pc = 21;
+     }
+-    if (sProgSize == 451 && GsGpu_Enabled() && getenv("BT3_VU_INTERP") == NULL) {
++    if (sProgSize == 451 && GsGpu_Enabled() && !interp) {
+         if (addr >= 0) {          /* MSCALF 0: constants to registers only */
+             sP6Batches = 0;
+             sHle++;
+@@ -842,7 +848,7 @@
+         sHle++;
+         return;
+     }
+-    if ((sProgSize == 94 || sProgSize == 104) && GsGpu_Enabled() && getenv("BT3_VU_INTERP") == NULL) {
++    if ((sProgSize == 94 || sProgSize == 104) && GsGpu_Enabled() && !interp) {
+         /* MSCALF 0 only loads registers; every MSCNT is one batch */
+         if (addr >= 0 || hle_program78(sProgSize == 94 ? 3 : 4)) {
+             sHle++;
+@@ -851,7 +857,7 @@
+         run(0); /* a batch the shader path cannot take: give the interpreter the registers the setup loads */
+         vu.pc = sProgSize == 94 ? 15 : 52;
+     }
+-    if ((sProgSize == 99 || sProgSize == 101) && GsGpu_Enabled() && getenv("BT3_VU_INTERP") == NULL) {
++    if ((sProgSize == 99 || sProgSize == 101) && GsGpu_Enabled() && !interp) {
+         /* MSCALF 0 only loads registers; every MSCNT is one batch */
+         if (addr >= 0 || hle_program2()) {
+             sHle++;
+@@ -860,7 +866,7 @@
+         run(0); /* a batch the shader path cannot take: give the interpreter the registers the setup loads */
+         vu.pc = 16;
+     }
+-    if (sProgSize == 124 && GsGpu_Enabled() && getenv("BT3_VU_INTERP") == NULL) {
++    if (sProgSize == 124 && GsGpu_Enabled() && !interp) {
+         /* MSCALF 0 only loads registers; every MSCNT is one batch */
+         if (addr >= 0 || hle_program1()) {
+             sHle++;
+@@ -869,7 +875,7 @@
+         run(0);
+         vu.pc = 15;
+     }
+-    if (sProgSize == 127 && GsGpu_Enabled() && getenv("BT3_VU_INTERP") == NULL) {
++    if (sProgSize == 127 && GsGpu_Enabled() && !interp) {
+         /* MSCALF 0 only prepares derived constants (the shader derives them itself); every MSCNT is one batch */
+         if (addr >= 0 || hle_program0()) {
+             sHle++;

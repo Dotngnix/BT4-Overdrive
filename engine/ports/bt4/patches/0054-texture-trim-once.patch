@@ -1,0 +1,33 @@
+WiiU-PORT-LAB: gs_draw: the texture cache budget read once; menu_hd_trim skipped without enlarged menu art
+
+--- a/port/src/gs/gs_draw.c
++++ b/port/src/gs/gs_draw.c
+@@ -891,10 +891,14 @@
+    scene may exceed the budget: never destroy a texture referenced by that scene.
+    A small eviction band avoids repeatedly throwing out the entire warm cache. */
+ static void texture_cache_trim(void) {
+-    uint64_t budget=192ull<<20,target;
++    static uint64_t budget=0;
++    uint64_t target;
+     unsigned i,n=0,retired=0;
+-    const char *setting=getenv("BT3_TEXTURE_CACHE_MB");
+-    if(setting) {int mb=atoi(setting);if(mb>=32&&mb<=2048)budget=(uint64_t)mb<<20;}
++    if(!budget) { /* (read once: getenv each list) */
++        const char *setting=getenv("BT3_TEXTURE_CACHE_MB");
++        budget=192ull<<20;
++        if(setting) {int mb=atoi(setting);if(mb>=32&&mb<=2048)budget=(uint64_t)mb<<20;}
++    }
+     if(sTextureBytes<=budget)return;
+     target=budget-budget/8;
+     for(i=0;i<(unsigned)gsTexCount;++i) {
+@@ -913,6 +917,10 @@
+     uint64_t bytes = incoming;
+     uint32_t i, n = 0;
+     int changed = 0;
++    if (sMenuHD < 2) {
++        return; /* WiiU-PORT-LAB: no enlarged menu art without it (replaced 4: menu_hd_arrived); the walk over the whole
++                   texture cache each list was 4 % of a list not drawn on the console */
++    }
+     for (i = 0; i < (uint32_t)gsTexCount; ++i) {
+         if (sTex[i].replaced == 4) { bytes += (uint64_t)sTex[i].rw * sTex[i].rh * 4; }
+     }

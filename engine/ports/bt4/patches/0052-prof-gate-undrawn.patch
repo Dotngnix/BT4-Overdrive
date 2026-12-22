@@ -1,0 +1,13 @@
+WiiU-PORT-LAB: Wii U profiler gate: 1 while a drawn list runs, 2 while one not drawn (BT4_PROF_GATE=2)
+
+--- a/port/src/gs/gs_core.c
++++ b/port/src/gs/gs_core.c
+@@ -2489,7 +2489,7 @@
+                 extern volatile int gPortProfGate __attribute__((weak)); /* (wiiu_main.c: BT4_PROF_GATE) */
+                 sRst = sRstAll[sk];
+                 if (&gPortProfGate != NULL) {
+-                    gPortProfGate = !sk;
++                    gPortProfGate = sk ? 2 : 1; /* (1 a drawn list, 2 one not drawn) */
+                 }
+                 RS0();
+                 run_frozen();

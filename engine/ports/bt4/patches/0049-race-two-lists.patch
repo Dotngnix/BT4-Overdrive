@@ -1,0 +1,146 @@
+WiiU-PORT-LAB: BT3_GS_RACE with two list slots: one record per copy, blocks re-hashed where recorded (no walk of a rewritten chain), changed big blocks counted
+
+--- a/port/src/gs/gs_core.c
++++ b/port/src/gs/gs_core.c
+@@ -2210,8 +2210,10 @@
+ /* BT3_GS_RACE=1 (with the render thread): finds data of a frame's list that the game changes while the list is
+    being drawn. The list's blocks are hashed when the game hands the list over and again when the drawing is
+    done; a block that differs is reported with its address. */
+-static struct { uint32_t tag, data, qwc, id; uint64_t hash; } sRace[2][8192];
+-static uint32_t sRaceCount[2];
++/* (WiiU-PORT-LAB: [0] and [1] the lists as handed over, one for each of BT4_LIST_AHEAD's two copies; [2] after
++   drawing) */
++static struct { uint32_t tag, data, qwc, id; uint64_t hash; } sRace[3][8192];
++static uint32_t sRaceCount[3];
+ 
+ static void race_walk(uint32_t tadr, int which) {
+     uint32_t stack[2], sp = 0, n = 0;
+@@ -2251,39 +2253,93 @@
+     sRaceCount[which] = n;
+ }
+ 
+-static void race_compare(void) {
++/* After drawing: the blocks recorded when the list was handed over, hashed again where they were (not the chain
++   walked again: with BT4_LIST_AHEAD the game may have rewritten it by then, and a walk of a rewritten chain read an
++   address out of memory on the console: a fault on the render thread, the GPU left mid-picture). */
++static struct { uint32_t data, qwc, id, n; } sRaceHist[256];
++static uint32_t sRaceHistN;
++static void race_rehash(int was) {
++    uint32_t n = sRaceCount[was], k, i;
++    for (k = 0; k < n; k++) {
++        const uint32_t *tag = (const uint32_t *)Port_Ptr(sRace[was][k].tag), *data = (const uint32_t *)Port_Ptr(sRace[was][k].data);
++        uint64_t h = 1469598103934665603ull;
++        for (i = 0; i < 4; i++) {
++            h = (h ^ tag[i]) * 1099511628211ull;
++        }
++        for (i = 0; i < sRace[was][k].qwc * 4; i++) {
++            h = (h ^ data[i]) * 1099511628211ull;
++        }
++        sRace[2][k] = sRace[was][k];
++        sRace[2][k].hash = h;
++    }
++    sRaceCount[2] = n;
++}
++
++static void race_compare(int was) {
+     uint32_t i, shown = 0;
+     {   /* WiiU-PORT-LAB: a summary every 60 lists: how much of the list is inline in the packet (CNT/NEXT/CALL/RET/END)
+            or referenced (REF/REFE/REFS), and how much of each the game changed while the list was drawn */
+-        static uint64_t tot[2], chg[2], big[2];
++        static uint64_t tot[2], chg[2], big[2], chgBig[2];
+         static uint32_t nb[2], nc[2], lists;
+-        for (i = 0; i < sRaceCount[0] && i < sRaceCount[1]; i++) {
+-            int ref = sRace[0][i].id == 0 || sRace[0][i].id == 3 || sRace[0][i].id == 4;
+-            uint32_t bytes = sRace[0][i].qwc * 16;
++        for (i = 0; i < sRaceCount[was] && i < sRaceCount[2]; i++) {
++            int ref = sRace[was][i].id == 0 || sRace[was][i].id == 3 || sRace[was][i].id == 4;
++            uint32_t bytes = sRace[was][i].qwc * 16;
+             tot[ref] += bytes;
+             nb[ref]++;
+             big[ref] += bytes >= 4096 ? bytes : 0;
+-            if (sRace[0][i].hash != sRace[1][i].hash || sRace[0][i].tag != sRace[1][i].tag) {
++            if (sRace[was][i].hash != sRace[2][i].hash || sRace[was][i].tag != sRace[2][i].tag) {
+                 chg[ref] += bytes;
++                chgBig[ref] += bytes >= 4096 ? bytes : 0;
++                if (bytes >= 4096) { /* (which big blocks change: address, size and kind, counted over the run) */
++                    uint32_t k;
++                    for (k = 0; k < sRaceHistN && (sRaceHist[k].data != sRace[was][i].data || sRaceHist[k].qwc != sRace[was][i].qwc); k++) {
++                    }
++                    if (k == sRaceHistN && sRaceHistN < 256) {
++                        sRaceHist[k].data = sRace[was][i].data;
++                        sRaceHist[k].qwc = sRace[was][i].qwc;
++                        sRaceHist[k].id = sRace[was][i].id;
++                        sRaceHistN++;
++                    }
++                    if (k < sRaceHistN) {
++                        sRaceHist[k].n++;
++                    }
++                }
+                 nc[ref]++;
+             }
+         }
+         if (++lists == 60) {
+-            fprintf(stderr, "race summary (KB a list): inline %u KB in %u blocks (%u KB in blocks of 4 KB+), changed while drawn %u KB in %u; "
+-                    "referenced %u KB in %u blocks (%u KB in blocks of 4 KB+), changed %u KB in %u\n",
++            fprintf(stderr, "race summary (KB a list): inline %u KB in %u blocks (%u KB in blocks of 4 KB+), changed while drawn %u KB in %u (%u KB of it in blocks of 4 KB+); "
++                    "referenced %u KB in %u blocks (%u KB in blocks of 4 KB+), changed %u KB in %u (%u KB of it in blocks of 4 KB+)\n",
+                     (unsigned)(tot[0] / lists >> 10), nb[0] / lists, (unsigned)(big[0] / lists >> 10), (unsigned)(chg[0] / lists >> 10), nc[0] / lists,
+-                    (unsigned)(tot[1] / lists >> 10), nb[1] / lists, (unsigned)(big[1] / lists >> 10), (unsigned)(chg[1] / lists >> 10), nc[1] / lists);
+-            tot[0] = tot[1] = chg[0] = chg[1] = big[0] = big[1] = 0;
++                    (unsigned)(chgBig[0] / lists >> 10),
++                    (unsigned)(tot[1] / lists >> 10), nb[1] / lists, (unsigned)(big[1] / lists >> 10), (unsigned)(chg[1] / lists >> 10), nc[1] / lists,
++                    (unsigned)(chgBig[1] / lists >> 10));
++            tot[0] = tot[1] = chg[0] = chg[1] = big[0] = big[1] = chgBig[0] = chgBig[1] = 0;
++            {
++                static unsigned summaries;
++                if (++summaries % 5 == 0) {
++                    uint32_t k;
++                    fprintf(stderr, "race: big blocks that changed while drawn, so far (%u):", sRaceHistN);
++                    for (k = 0; k < sRaceHistN; k++) {
++                        fprintf(stderr, " %08x+%u/id%u x%u", sRaceHist[k].data, sRaceHist[k].qwc * 16, sRaceHist[k].id, sRaceHist[k].n);
++                    }
++                    fprintf(stderr, "\n");
++                }
++            }
+             nb[0] = nb[1] = nc[0] = nc[1] = lists = 0;
+         }
+     }
+-    if (sRaceCount[0] != sRaceCount[1]) {
+-        fprintf(stderr, "race: frame %u: the list had %u blocks when handed over and %u after drawing\n", sFrame, sRaceCount[0], sRaceCount[1]);
++    if (sRaceCount[was] != sRaceCount[2]) {
++        fprintf(stderr, "race: frame %u: the list had %u blocks when handed over and %u after drawing\n", sFrame, sRaceCount[was], sRaceCount[2]);
++    }
++    static unsigned detailed; /* (the blocks themselves: the first 40 lists only) */
++    if (++detailed > 40) {
++        return;
+     }
+-    for (i = 0; i < sRaceCount[0] && i < sRaceCount[1] && shown < 6; i++) {
+-        if (sRace[0][i].hash != sRace[1][i].hash || sRace[0][i].tag != sRace[1][i].tag) {
++    for (i = 0; i < sRaceCount[was] && i < sRaceCount[2] && shown < 6; i++) {
++        if (sRace[was][i].hash != sRace[2][i].hash || sRace[was][i].tag != sRace[2][i].tag) {
+             fprintf(stderr, "race: frame %u: block %u of %u changed while drawn: tag at %08x id %u, %u quadwords of data at %08x\n", sFrame, i,
+-                    sRaceCount[0], sRace[0][i].tag, sRace[0][i].id, sRace[0][i].qwc, sRace[0][i].data);
++                    sRaceCount[was], sRace[was][i].tag, sRace[was][i].id, sRace[was][i].qwc, sRace[was][i].data);
+             shown++;
+         }
+     }
+@@ -2519,8 +2575,8 @@
+                 }
+             }
+             if (getenv("BT3_GS_RACE") != NULL) {
+-                race_walk(tadr, 1);
+-                race_compare();
++                race_rehash(ahead_on() && sRunBuf >= 0 ? sRunBuf : 0);
++                race_compare(ahead_on() && sRunBuf >= 0 ? sRunBuf : 0);
+             }
+             pthread_mutex_lock(&sLock);
+             while (sPendRegN != 0 && (sPendRegFrom != 0 || !sPendList.valid)) { /* the register writes queued after the list just drawn */
+@@ -3036,7 +3092,7 @@
+     start = t;
+     if (sThreaded) {
+         if (getenv("BT3_GS_RACE") != NULL) {
+-            race_walk(tadr, 0);
++            race_walk(tadr, ahead_on() ? sFzCur : 0);
+         }
+         uint64_t f0 = stat_on() ? now_ns() : 0;
+         if (ahead_on()) {

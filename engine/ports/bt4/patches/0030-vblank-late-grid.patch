@@ -1,0 +1,18 @@
+WiiU-PORT-LAB: A new pacing grid starts now, not a blank later (no idle wait when already behind)
+
+--- a/port/src/plat_stub.c
++++ b/port/src/plat_stub.c
+@@ -285,7 +285,12 @@
+         sPaceSlack = 1;
+     } else {
+         after = t;
+-        next = t + BLANK_NS; /* the first one, or more than a tenth of a second behind: a new grid from now */
++        /* the first one, or more than a tenth of a second behind: a new grid from now. WiiU-PORT-LAB: from now, not
++           a blank later: the next call (the fight's second blank of the tick, right after) found that blank still
++           ahead and waited a whole period for it, a machine already behind idling (the Wii U: every third tick,
++           5 ms a tick on average). Now it is reached late and not waited for, as above; a machine that keeps up is
++           paced as before. */
++        next = t;
+         sPaceReset++;
+     }
+     /* BT3_GS_VERBOSE: once a second, how evenly the vertical blanks came (they should be 16.68 ms apart) */

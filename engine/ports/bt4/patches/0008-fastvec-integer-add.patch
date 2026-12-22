@@ -1,0 +1,53 @@
+diff --git a/port/src/plat_fastvec.c b/port/src/plat_fastvec.c
+index 766effe..3d61458 100644
+--- a/port/src/plat_fastvec.c
++++ b/port/src/plat_fastvec.c
+@@ -95,6 +95,40 @@ uint32_t Port_FastMul(uint32_t a, uint32_t b) {
+     return mul_core(a, b, 0);
+ }
+ 
++#if defined(__PPC__) || defined(WPL_FASTADD_INT)
++/* WiiU-PORT-LAB: the same sum in integers, for the Wii U. Its processor has no move between integer and floating-point
++   registers: each one goes through memory and stalls (load-hit-store), and the version below makes four of them per
++   call (Port_FastAdd was 12 % of the game thread). The reasoning is the one above: the exact sum of the two 24-bit
++   mantissas, exponents at most 28 apart, fits 53 bits; its first 24 bits are the result. An exact zero, and results
++   outside the ordinary range, take the long way, as they do above (a zero there has exponent 0). Checked against
++   the long way with port/tools/fastvec_check.c built with -DWPL_FASTADD_INT. */
++uint32_t Port_FastAdd(uint32_t a, uint32_t b) {
++    uint32_t ea = EXP(a), eb = EXP(b);
++    if (ea - 1u < 254u && eb - 1u < 254u && (uint32_t)((int32_t)ea - (int32_t)eb + 28) <= 56u) {
++        uint32_t sign, er, top, m;
++        uint64_t x, y, sum;
++        int d;
++        if (ea < eb || (ea == eb && (a & 0x7FFFFFu) < (b & 0x7FFFFFu))) { /* |a| >= |b| from here */
++            uint32_t t = a; a = b; b = t;
++            t = ea; ea = eb; eb = t;
++        }
++        d = (int)(ea - eb);
++        x = (uint64_t)((a & 0x7FFFFFu) | 0x800000u) << d;
++        y = (uint64_t)((b & 0x7FFFFFu) | 0x800000u);
++        sign = a & 0x80000000u;
++        sum = ((a ^ b) & 0x80000000u) ? x - y : x + y; /* (x >= y: |a| >= |b|) */
++        if (sum != 0) {
++            top = 63u - (uint32_t)__builtin_clzll(sum); /* its highest bit; the value is sum * 2^(eb - 150) */
++            er = eb + top - 23u;                        /* (unsigned: below 1 it wraps and is refused) */
++            if (er - 1u < 254u) {
++                m = top >= 23u ? (uint32_t)(sum >> (top - 23u)) : (uint32_t)sum << (23u - top);
++                return sign | er << 23 | (m & 0x7FFFFFu);
++            }
++        }
++    }
++    return add_core(a, b, 0);
++}
++#else
+ uint32_t Port_FastAdd(uint32_t a, uint32_t b) {
+     if ((uint32_t)(EXP(a) - 1) < 254u && (uint32_t)(EXP(b) - 1) < 254u && (uint32_t)((int32_t)EXP(a) - (int32_t)EXP(b) + 28) <= 56u) {
+         float fa, fb, f;
+@@ -115,6 +149,7 @@ uint32_t Port_FastAdd(uint32_t a, uint32_t b) {
+     }
+     return add_core(a, b, 0);
+ }
++#endif
+ 
+ /*
+  * per component c: ((r0.c * v.x + r1.c * v.y) + r2.c * v.z) + r3.c * v.w      (mtx_apply of src/port/vu0_b.c)

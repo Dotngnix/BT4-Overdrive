@@ -1,0 +1,38 @@
+WiiU-PORT-LAB: the vertex programs' vertices copied into the frame's array without reading its lines first (Wii U)
+
+--- a/port/src/gs/gs_draw.c
++++ b/port/src/gs/gs_draw.c
+@@ -2835,7 +2835,15 @@
+         }
+     }
+     d.count = gsVuIdxCount - d.first;
+-    memcpy(&gsVuVerts[gsVuVertCount * 12], vertices, count * 48);
++    {   /* WiiU-PORT-LAB: on the Wii U into the frame's array without reading its lines first (wiiu/upload_rt.c):
++           this copy was 11 % of the game thread in the console's demo fight, its cost the write misses */
++        extern void Port_CopyFresh(void *dst, const void *src, uint32_t n) __attribute__((weak));
++        if (Port_CopyFresh != NULL) {
++            Port_CopyFresh(&gsVuVerts[gsVuVertCount * 12], vertices, count * 48);
++        } else {
++            memcpy(&gsVuVerts[gsVuVertCount * 12], vertices, count * 48);
++        }
++    }
+     gsVuVertCount += count;
+     gsTargets[d.target].draws++;
+     gsTargets[d.target].gen = gGsPageGen[gsTargets[d.target].fbp & 511];
+@@ -2907,7 +2915,15 @@
+         }
+     }
+     d.count = gsVuIdxCount - d.first;
+-    memcpy(&gsVuVerts[gsVuVertCount * 12], vertices, count * 48);
++    {   /* WiiU-PORT-LAB: on the Wii U into the frame's array without reading its lines first (wiiu/upload_rt.c):
++           this copy was 11 % of the game thread in the console's demo fight, its cost the write misses */
++        extern void Port_CopyFresh(void *dst, const void *src, uint32_t n) __attribute__((weak));
++        if (Port_CopyFresh != NULL) {
++            Port_CopyFresh(&gsVuVerts[gsVuVertCount * 12], vertices, count * 48);
++        } else {
++            memcpy(&gsVuVerts[gsVuVertCount * 12], vertices, count * 48);
++        }
++    }
+     gsVuVertCount += count;
+     gsTargets[d.target].draws++;
+     gsTargets[d.target].gen = gGsPageGen[gsTargets[d.target].fbp & 511];

@@ -1,0 +1,28 @@
+WiiU-PORT-LAB: PSMCT32 uploads eight pixels at a time (one block row: one address, four 8-byte copies).
+In the attract fight the game sends ~2.5 MB of textures a tick; this loop was a third of the game thread.
+Test: wiiu/bench/test_ct32_upload.c (bench.py test).
+
+--- a/port/src/gs/gs_core.c
++++ b/port/src/gs/gs_core.c
+@@ -880,6 +880,21 @@
+                 for (j = 0; j < run && (x & 1); j++, x++) {
+                     memcpy(&sVram[(base + ((x >> 6) << 11) + in[x & 63]) & 0xFFFFF], &p[(i + j) * 4], 4);
+                 }
++                for (; j + 1 < run && (x & 7); j += 2, x += 2) {
++                    memcpy(&sVram[(base + ((x >> 6) << 11) + in[x & 63]) & 0xFFFFF], &p[(i + j) * 4], 8);
++                }
++                /* WiiU-PORT-LAB: eight pixels at a time from x a multiple of 8: one row of a block, whose words are
++                   at +0 1 | 4 5 | 8 9 | 12 13 from the first (kCol32, every row), so one address and four 8-byte
++                   copies. In a fight the game sends about 2.5 MB of textures a tick; this loop was a third of the
++                   game thread on the Wii U (BT4_PROF). */
++                for (; j + 7 < run; j += 8, x += 8) {
++                    uint32_t *d = &sVram[(base + ((x >> 6) << 11) + in[x & 63]) & 0xFFFFF];
++                    const uint8_t *q = &p[(i + j) * 4];
++                    memcpy(d, q, 8);
++                    memcpy(d + 4, q + 8, 8);
++                    memcpy(d + 8, q + 16, 8);
++                    memcpy(d + 12, q + 24, 8);
++                }
+                 for (; j + 1 < run; j += 2, x += 2) {
+                     memcpy(&sVram[(base + ((x >> 6) << 11) + in[x & 63]) & 0xFFFFF], &p[(i + j) * 4], 8);
+                 }

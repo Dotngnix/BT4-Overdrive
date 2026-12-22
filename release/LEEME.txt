@@ -1,0 +1,84 @@
+==============================================================
+   DRAGON BALL Z: BUDOKAI TENKAICHI 4 - BT4 OVERDRIVE
+   Port nativo para Wii U
+   Creado por dotnginx
+==============================================================
+
+QUE NECESITAS
+-------------
+- Una Wii U con Aroma instalado (el entorno homebrew).
+- Una tarjeta SD de 16 GB o mas, en formato FAT32.
+- TU copia del juego de PS2 en formato .iso:
+  Dragon Ball Z: Budokai Tenkaichi 4, version B14 Rev2 LATINO
+  (SLUS-21978). Este paquete NO trae el juego.
+
+
+INSTALACION
+-----------
+1. Conecta la tarjeta SD de la Wii U al PC.
+
+2. Abre el instalador:
+     Windows:  bt4ov-installer.exe   (doble clic)
+     Linux:    bt4ov-installer       (doble clic o desde la terminal)
+   No muevas el instalador fuera de esta carpeta: necesita la
+   carpeta "files" que esta a su lado.
+
+3. Elige tu ISO del juego.
+
+4. Elige la tarjeta SD (su carpeta principal, la raiz).
+   Si prefieres, elige una carpeta vacia y despues copia TODO lo
+   que quede dentro a la raiz de la SD.
+
+5. Espera unos minutos (escribe unos 5 GB). Al terminar dice
+   "Listo".
+
+6. Pon la SD en la Wii U y abre "BT4 Overdrive" desde el menu.
+
+Truco: tambien puedes arrastrar la ISO encima del instalador.
+
+
+LA TARJETA QUEDA ASI
+--------------------
+   SD:/wiiu/apps/bt4/bt4_wiiu.wuhb      <- el juego
+   SD:/bt4/gamedata/                    <- datos sacados de tu ISO
+   SD:/bt4/fonts, tbo, translations ... <- recursos del port
+   SD:/bt4/saves/                       <- tus partidas
+
+
+CONTROLES
+---------
+- Se juega con el GamePad de Wii U.
+- Boton HOME: abre el menu HOME de la consola; desde ahi vuelves
+  al juego o lo cierras.
+
+
+SI ALGO NO FUNCIONA
+-------------------
+- "Esta ISO no es la version soportada": solo funciona la
+  B14 Rev2 LATINO. Otras versiones o regiones no sirven.
+
+- "No se pudo escribir": revisa que la SD tenga espacio libre
+  (unos 6 GB) y que no este bloqueada (la pestanita lateral).
+
+- Pantalla negra al abrir el juego: la carpeta "bt4" tiene que
+  estar en la RAIZ de la SD (SD:/bt4/gamedata).
+
+- La consola se queda pegada: manten pulsado el boton de
+  encendido unos segundos y vuelve a encenderla.
+
+
+A TENER EN CUENTA
+-----------------
+- Las peleas van a unas 28 imagenes por segundo en las mas
+  pesadas; algunos escenarios grandes van mas lentos. Los menus
+  pueden ir mas lentos. Se sigue mejorando.
+- Los archivos que genera el instalador salen de TU disco: son
+  solo para tu uso personal. No los compartas.
+
+
+--------------------------------------------------------------
+BT4 Overdrive - Creado por dotnginx
+Codigo fuente: https://github.com/Dotngnix/BT4-Overdrive
+Instalador: Apache-2.0. Motor: AGPL-3.0, basado en
+DBZ-BT4-Tag-Team-Decomp (NauTaro y colaboradores).
+--------------------------------------------------------------

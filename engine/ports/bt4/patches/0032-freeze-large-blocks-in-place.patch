@@ -1,0 +1,87 @@
+WiiU-PORT-LAB: the render thread reads list blocks of 4 KB and more where the game keeps them instead of a copy; BT3_GS_RACE summary of changed blocks
+
+--- a/port/src/gs/gs_core.c
++++ b/port/src/gs/gs_core.c
+@@ -2035,6 +2035,30 @@
+ 
+ static void race_compare(void) {
+     uint32_t i, shown = 0;
++    {   /* WiiU-PORT-LAB: a summary every 60 lists: how much of the list is inline in the packet (CNT/NEXT/CALL/RET/END)
++           or referenced (REF/REFE/REFS), and how much of each the game changed while the list was drawn */
++        static uint64_t tot[2], chg[2], big[2];
++        static uint32_t nb[2], nc[2], lists;
++        for (i = 0; i < sRaceCount[0] && i < sRaceCount[1]; i++) {
++            int ref = sRace[0][i].id == 0 || sRace[0][i].id == 3 || sRace[0][i].id == 4;
++            uint32_t bytes = sRace[0][i].qwc * 16;
++            tot[ref] += bytes;
++            nb[ref]++;
++            big[ref] += bytes >= 4096 ? bytes : 0;
++            if (sRace[0][i].hash != sRace[1][i].hash || sRace[0][i].tag != sRace[1][i].tag) {
++                chg[ref] += bytes;
++                nc[ref]++;
++            }
++        }
++        if (++lists == 60) {
++            fprintf(stderr, "race summary (KB a list): inline %u KB in %u blocks (%u KB in blocks of 4 KB+), changed while drawn %u KB in %u; "
++                    "referenced %u KB in %u blocks (%u KB in blocks of 4 KB+), changed %u KB in %u\n",
++                    (unsigned)(tot[0] / lists >> 10), nb[0] / lists, (unsigned)(big[0] / lists >> 10), (unsigned)(chg[0] / lists >> 10), nc[0] / lists,
++                    (unsigned)(tot[1] / lists >> 10), nb[1] / lists, (unsigned)(big[1] / lists >> 10), (unsigned)(chg[1] / lists >> 10), nc[1] / lists);
++            tot[0] = tot[1] = chg[0] = chg[1] = big[0] = big[1] = 0;
++            nb[0] = nb[1] = nc[0] = nc[1] = lists = 0;
++        }
++    }
+     if (sRaceCount[0] != sRaceCount[1]) {
+         fprintf(stderr, "race: frame %u: the list had %u blocks when handed over and %u after drawing\n", sFrame, sRaceCount[0], sRaceCount[1]);
+     }
+@@ -2567,9 +2591,25 @@
+    on the Wii U the data is copied by DMA (whole lines, wiiu/upload_rt.c Port_DmaCopy; memcpy was 60 % of the game
+    thread on the console), elsewhere by memcpy. */
+ 
++/* WiiU-PORT-LAB: blocks of BT4_FREEZE_MIN bytes and more (4096 by default) are not copied: the render thread reads them
++   where the game keeps them (the record: o[7] = 1, o[6] the data's address). On the console the lists of the demo
++   fight hold ~3.7 MB, ~3.1 MB of it in such blocks (models' and textures' data), and BT3_GS_RACE found the game
++   changing none of them while a list was drawn; the one it changes (the view the fighters are drawn with, ~1 KB)
++   and every small block are still copied. BT4_FREEZE_ALL=1 copies everything, as before. */
++static uint32_t freeze_min(void) {
++    static uint32_t min;
++    if (min == 0) {
++        const char *e = getenv("BT4_FREEZE_MIN");
++        min = getenv("BT4_FREEZE_ALL") != NULL && atoi(getenv("BT4_FREEZE_ALL")) != 0 ? 0xFFFFFFFFu
++              : e != NULL && atoi(e) > 0 ? (uint32_t)atoi(e) : 4096u;
++    }
++    return min;
++}
++
+ static void freeze_block(const uint32_t *tag, const uint32_t *data, uint32_t qwc, int tte) {
+     uint32_t n = qwc * 16, lead = (uint32_t)((uintptr_t)data & 31), span = (lead + n + 31) & ~31u;
+-    size_t need = 8 + span / 4;
++    int byRef = n >= freeze_min();
++    size_t need = byRef ? 8 : 8 + span / 4;
+     uint32_t *o;
+ 
+     if (sFrozenUsed + need > sFrozenSize) {
+@@ -2601,6 +2641,12 @@
+     o[0] = qwc;
+     o[1] = (uint32_t)tte;
+     memcpy(o + 2, tag, 16);
++    if (byRef) {
++        o[6] = (uint32_t)(uintptr_t)data;
++        o[7] = 1;
++        sFrozenUsed += need;
++        return;
++    }
+     o[6] = lead;
+     o[7] = 0;
+     if (Port_DmaCopy == NULL || !Port_DmaCopy(o + 8, (const uint8_t *)data - lead, span)) {
+@@ -2616,6 +2662,11 @@
+     GsGpu_ListStart();
+     while (at < sFrozenUsed) {
+         const uint32_t *b = sFrozen + at;
++        if (b[7] == 1) { /* (read where the game keeps it) */
++            chain_block(b + 2, (const uint32_t *)(uintptr_t)b[6], b[0], (int)b[1]);
++            at += 8;
++            continue;
++        }
+         chain_block(b + 2, (const uint32_t *)((const uint8_t *)(b + 8) + b[6]), b[0], (int)b[1]);
+         at += 8 + (size_t)((b[6] + b[0] * 16 + 31) & ~31u) / 4;
+     }

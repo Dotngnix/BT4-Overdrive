@@ -1,0 +1,55 @@
+WiiU-PORT-LAB: BT4_RENDER_STATS: lists drawn and not drawn apart
+
+--- a/port/src/gs/gs_core.c
++++ b/port/src/gs/gs_core.c
+@@ -1340,7 +1340,8 @@
+ /* WiiU-PORT-LAB: BT4_RENDER_STATS=1: the render thread's time by stage, every 60 lists, in microseconds a list:
+    0 the vertex programs (GsVu1_Call: the shader versions' draws included), 1 VIF unpacks, 2 image transfers into GS
+    memory (hashing, deferring), 3 the end of the frame (the back end's replay to the GPU, present), 4 the whole list. */
+-static uint64_t sRst[5];
++static uint64_t sRstAll[2][5], *sRst = sRstAll[0]; /* [0] lists drawn, [1] lists not drawn (GS_NO_PICTURE) */
++static unsigned sRstLists[2];
+ static uint32_t sRsCalls, sRsGif, sRsDraws; /* (BT4_RENDER_STATS: vertex program calls, GIF packets) */
+ static uint32_t sUnpWords[32], sUnpCount[32], sUnpNum[32]; /* (BT4_RENDER_STATS: unpacks by format, c & 0x1F: vn vl and the mask bit) */
+ static int rstat_on(void) {
+@@ -2216,17 +2217,27 @@
+             }
+             {
+                 uint64_t r0 = stat_on() ? now_ns() : 0;
++                int sk = GS_NO_PICTURE ? 1 : 0;
++                sRst = sRstAll[sk];
+                 RS0();
+                 run_frozen();
+                 RS1(4);
+                 if (rs0_ != 0) {
+                     static unsigned lists;
++                    sRstLists[sk]++;
+                     if (++lists == 60) {
+-                        unsigned t = (unsigned)(sRst[4] / 60000), a = (unsigned)(sRst[0] / 60000), u = (unsigned)(sRst[1] / 60000);
+-                        unsigned x = (unsigned)(sRst[2] / 60000), f = (unsigned)(sRst[3] / 60000);
+-                        fprintf(stderr, "render stats (us a list): whole %u = vertex programs %u + unpacks %u + image transfers %u + frame end %u + the rest (list walk, GIF) %u; "
+-                                "%u vertex program calls, %u GIF runs, %u draws recorded a list\n",
+-                                t, a, u, x, f, t - a - u - x - f, sRsCalls / 60, sRsGif / 60, sRsDraws / 60);
++                        int j;
++                        for (j = 0; j < 2; j++) {
++                            uint64_t *r = sRstAll[j];
++                            unsigned m = sRstLists[j] ? sRstLists[j] : 1;
++                            unsigned t = (unsigned)(r[4] / m / 1000), a = (unsigned)(r[0] / m / 1000), u = (unsigned)(r[1] / m / 1000);
++                            unsigned x = (unsigned)(r[2] / m / 1000), f = (unsigned)(r[3] / m / 1000);
++                            fprintf(stderr, "render stats (us a list, %u %s): whole %u = vertex programs %u + unpacks %u + image transfers %u + frame end %u + the rest (list walk, GIF) %u\n",
++                                    sRstLists[j], j ? "not drawn" : "drawn", t, a, u, x, f, t - a - u - x - f);
++                            memset(r, 0, 5 * sizeof(uint64_t));
++                            sRstLists[j] = 0;
++                        }
++                        fprintf(stderr, "render stats: %u vertex program calls, %u GIF runs, %u draws recorded a list\n", sRsCalls / 60, sRsGif / 60, sRsDraws / 60);
+                         sRsCalls = sRsGif = sRsDraws = 0;
+                         {
+                             extern unsigned gRsTexCalls, gRsTexRehash, gRsTexMade; /* gs_draw.c */
+@@ -2237,7 +2248,6 @@
+                             gRsTexCalls = gRsTexRehash = gRsTexMade = 0;
+                             gRsTexRehashNs = gRsTexMadeNs = gRsTexPackNs = 0;
+                         }
+-                        memset(sRst, 0, sizeof sRst);
+                         {
+                             static const char *const fmt[16] = {"S-32", "S-16", "S-8", "?", "V2-32", "V2-16", "V2-8", "?", "V3-32", "V3-16", "V3-8", "?", "V4-32", "V4-16", "V4-8", "V4-5"};
+                             char line[600];

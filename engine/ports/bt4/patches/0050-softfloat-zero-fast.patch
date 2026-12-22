@@ -1,0 +1,34 @@
+WiiU-PORT-LAB: PS2 add and multiply: a zero operand on the inline fast way (the same result as the long way)
+
+--- a/port/src/softfloat_ps2_inl.h
++++ b/port/src/softfloat_ps2_inl.h
+@@ -83,6 +83,19 @@
+             }
+         }
+     }
++    /* WiiU-PORT-LAB: a zero operand (exponent 0, as add_core_long counts it) and an ordinary other: that other, as
++       add_core_long returns it; both zero: the sign both share. Common in the game's vectors, and the long way's
++       share of the game thread on the console was ~5 %. */
++    if (ea == 0) {
++        if (eb - 1u < 254u) {
++            return b;
++        }
++        if (eb == 0) {
++            return a & b & SIGN;
++        }
++    } else if (eb == 0 && ea - 1u < 254u) {
++        return a;
++    }
+     return add_slow(a, b);
+ }
+ static inline __attribute__((always_inline, unused)) uint32_t mul_fast(uint32_t a, uint32_t b) {
+@@ -95,6 +108,9 @@
+             return ((a ^ b) & SIGN) | (er << 23) | ((uint32_t)(m >> (23 + top)) & 0x7FFFFFu);
+         }
+     }
++    if (ea == 0 || eb == 0) { /* (WiiU-PORT-LAB: a zero operand: the sign alone, as mul_core_long gives it) */
++        return (a ^ b) & SIGN;
++    }
+     return mul_slow(a, b);
+ }
+ static inline uint32_t add_core(uint32_t a, uint32_t b, int nearest) {

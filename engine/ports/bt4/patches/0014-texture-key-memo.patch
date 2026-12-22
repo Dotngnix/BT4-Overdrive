@@ -1,0 +1,102 @@
+WiiU-PORT-LAB: texture_get: the content part of a texture's cache key (page and palette hashes) remembered until GS memory is written (gGsVramGen; 96 % hits in a fight), instead of going over every page for each primitive; the lookup's two clock reads only for BT3_DRAW_LOG.
+Wii U, Cemu, demo fight: 27.5 -> 27.9 fps, heavy scenes +1-2 (minimum 17 -> 19).
+
+--- a/port/src/gs/gs_core.c
++++ b/port/src/gs/gs_core.c
+@@ -42,6 +42,7 @@
+ 
+ GsState gGs;
+ uint32_t gGsPageGen[512];
++uint32_t gGsVramGen;
+ unsigned gGsFbUploads; /* bit 0 / 1: pixels were uploaded into display buffer 0 / 0x70 since the back end last looked */
+ int gGsResim; /* replay status captured with the list, never read live from the game thread */
+ unsigned gGsFrame;
+@@ -219,6 +220,7 @@
+     for (i = 0; i < 512; i++) {
+         gGsPageGen[i] = sKept.gen[i] != 0 ? sKept.gen[i] + sMoved : 0;
+     }
++    gGsVramGen++;
+     GsVu1_StateKeep(1);
+     if (sGpu) {
+         extern void GsGpu_PagesMoved(uint32_t delta); /* gs_gpu.c */
+@@ -780,6 +782,7 @@
+                 draw_sprite(sf, ctx, &gs.vtx[0], &gs.vtx[1]);
+                 gGsPageGen[fb]++;
+                 gGsPageGen[(fb + 1) & 511]++;
++                gGsVramGen++;
+             } else if (kick) {
+                 if (sGpu) { GsGpu_Draw(6, ctx, gs.vtx); } else { draw_sprite(sf, ctx, &gs.vtx[0], &gs.vtx[1]); }
+             }
+@@ -931,6 +934,7 @@
+         for (i = first; i <= last; i++) {
+             gGsPageGen[i & 511]++;
+         }
++        gGsVramGen++;
+     }
+ }
+ 
+--- a/port/src/gs/gs_draw.c
++++ b/port/src/gs/gs_draw.c
+@@ -1209,12 +1209,29 @@
+     rw = tw; rh = th;
+     menuHd = (menuHd || Port_GameProfileMenuActive()) && sMenuHD >= 2 && tw >= 16 && th >= 16;
+     pages = ((tbw ? tbw : 1) * 64 * th * (bits == 24 ? 32 : bits) / 8 + 8191) / 8192;
+-    /* `gen` identifies the CONTENT: a hash over the pages the texture and its palette occupy */
+-    for (i = 0; i <= pages; i++) {
+-        gen = (gen ^ Gs_PageHash(tbp / 32 + i)) * 16777619u + i;
+-    }
+-    if (bits <= 8) {
+-        gen = (gen ^ clut_hash(cbp, cpsm, bits == 8 ? 256 : 16)) * 16777619u;
++    /* `gen` identifies the CONTENT: a hash over the pages the texture and its palette occupy.
++       WiiU-PORT-LAB: remembered (64 entries, by where the texture and its palette are) until anything is written to
++       GS memory (gGsVramGen): the same value, without going over every page again for each primitive; a 512 x 512
++       texture is 129 pages, and that loop was 10 % of the render thread on the Wii U in a fight's heavy scenes. */
++    {
++        static struct { uint32_t vramGen, tbp, pages, clut, gen; } memo[64];
++        uint32_t clut = bits <= 8 ? (cbp << 6 | cpsm << 1 | (bits == 8)) + 1 : 0;
++        uint32_t slot = ((tbp * 2654435761u) ^ (clut * 40503u) ^ pages) >> 5 & 63;
++        if (memo[slot].vramGen == gGsVramGen + 1 && memo[slot].tbp == tbp && memo[slot].pages == pages && memo[slot].clut == clut) {
++            gen = memo[slot].gen;
++        } else {
++            for (i = 0; i <= pages; i++) {
++                gen = (gen ^ Gs_PageHash(tbp / 32 + i)) * 16777619u + i;
++            }
++            if (bits <= 8) {
++                gen = (gen ^ clut_hash(cbp, cpsm, bits == 8 ? 256 : 16)) * 16777619u;
++            }
++            memo[slot].vramGen = gGsVramGen + 1;
++            memo[slot].tbp = tbp;
++            memo[slot].pages = pages;
++            memo[slot].clut = clut;
++            memo[slot].gen = gen;
++        }
+     }
+     /* Font replacements follow their settings and resolution. A new label catalog also refreshes cached Battle
+        texture identities when the artwork is still on "Original". */
+@@ -1891,9 +1908,14 @@
+                 sBlockSample = 0;
+             }
+         } else {
+-            uint64_t tg0=gpu_now();
++            /* WiiU-PORT-LAB: timed only for BT3_DRAW_LOG (as gs_core.c times its parts): two clock reads for each
++               draw were 3 % of the Wii U's render thread */
++            static int timed = -1;
++            uint64_t tg0;
++            if (timed < 0) timed = getenv("BT3_DRAW_LOG") != NULL;
++            tg0 = timed ? gpu_now() : 0;
+             d->tex = texture_get(ctx, gPortMenuMode && !vu);
+-            gDrawLookNs+=gpu_now()-tg0;
++            if (timed) gDrawLookNs += gpu_now() - tg0;
+         }
+     }
+     d->sampler = (int)((gGs.tex1[ctx] >> 5) & 1) | ((cl & 3) ? 2 : 0) | (((cl >> 2) & 3) ? 4 : 0);
+--- a/port/src/gs/gs_internal.h
++++ b/port/src/gs/gs_internal.h
+@@ -29,6 +29,7 @@
+ } GsState;
+ 
+ extern GsState gGs;
++extern uint32_t gGsVramGen; /* WiiU-PORT-LAB: bumped with any page's gGsPageGen (gs_draw.c texture_get's memo) */
+ extern uint32_t gGsPageGen[512]; /* bumped whenever an upload writes into that 8 KB page of GS memory */
+ extern unsigned gGsFrame;
+ 

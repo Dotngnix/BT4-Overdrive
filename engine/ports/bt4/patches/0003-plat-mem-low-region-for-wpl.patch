@@ -1,0 +1,33 @@
+diff --git a/port/src/plat_mem.c b/port/src/plat_mem.c
+index 0b74e45..2ed023b 100644
+--- a/port/src/plat_mem.c
++++ b/port/src/plat_mem.c
+@@ -28,7 +28,7 @@ static uint32_t sHeapNext = HEAP_FIRST, sHeapEnd = HEAP_END;
+ 
+ /* The 64-bit builds (the game's pointers 4 bytes wide, ptr32.py) keep the port's blocks for the game in a region of
+    their own (Port_LowAlloc); the 32-bit build uses the C library's. */
+-#if defined(__x86_64__) || defined(__APPLE__)
++#if defined(__x86_64__) || defined(__APPLE__) || defined(WPL_LOW_REGION) /* (WPL_LOW_REGION: WiiU-PORT-LAB's big-endian builds) */
+ #define PORT_LOW_REGION 1
+ #else
+ #define PORT_LOW_REGION 0
+@@ -634,6 +634,9 @@ __attribute__((constructor)) static void Port_MapMemory(void) {
+ #endif
+ #if defined(__x86_64__) && defined(_WIN32)
+     low_region_take();
++#endif
++#if defined(WPL_LOW_REGION) && !defined(__x86_64__) && !defined(__APPLE__)
++    low_region_take(); /* (a 32-bit program: no game thread of its own, every address is below 4 GB) */
+ #endif
+     map_heap();
+     map(0x10000000u, 0x10000, "the hardware registers");
+@@ -658,6 +661,9 @@ void *Port_Malloc(uint32_t size) {
+    4 GB in the 64-bit build, where the game keeps such an address in 4 bytes. The C library's malloc is not safe
+    for this there: it moves to mappings far above 4 GB whenever the break area cannot grow. */
+ #if PORT_LOW_REGION
++#ifndef MAP_32BIT
++#define MAP_32BIT 0 /* (a 32-bit program: anywhere is below 4 GB) */
++#endif
+ /* Takes the region of Port_LowAlloc. At the program's start (Port_MapMemory), before anything else can sit at its
+    address and before any state is saved: a state restored to before the region existed would otherwise take it a
+    second time, somewhere else. */

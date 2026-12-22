@@ -1,0 +1,318 @@
+WiiU-PORT-LAB: gs_core: the hashes of a list's uploads taken ahead on core 0 (BT4_PREHASH; fight ~14.2 -> ~15.7 pictures/s overall on the Wii U)
+
+--- a/port/src/gs/gs_core.c
++++ b/port/src/gs/gs_core.c
+@@ -1597,8 +1597,13 @@
+     }
+     return on;
+ }
++static int prehash_find(const uint8_t *p, uint32_t n, uint64_t *h);
+ static uint64_t upload_hash(const uint8_t *p, uint32_t full) {
+     extern uint64_t Port_Hash64(const void *src, uint32_t n) __attribute__((weak));
++    uint64_t pre;
++    if (prehash_find(p, full, &pre)) {
++        return pre;
++    }
+     if (Port_Hash64 != NULL) {
+         return Port_Hash64(p, full);
+     } else {
+@@ -2198,6 +2203,261 @@
+     }
+     return on;
+ }
++/* WiiU-PORT-LAB: BT4_PREHASH (on unless =0; Wii U only): the hashes of a waiting list's uploads taken ahead on core 0.
++   A list handed over while the render thread is still drawing the one before waits in its copy (sPendList); a helper
++   thread on core 0 (nearly idle) walks that copy's VIF and GIF packets the way vif() and Gs_Gif do, without acting on
++   them, and takes Port_Hash64 of the data of every IMAGE packet, keyed by where the data lies and its length. When
++   the render thread reaches such an upload, upload_hash takes the hash from the table instead of reading the data
++   again: the same function of the same bytes (the copy is not written from its hand-over until the list's end and
++   hold), so the keys are those it would compute. A walk that goes wrong only finds nothing (then the render thread
++   hashes, as before). Hashing the deferred uploads was ~10 % of a drawn list on the render thread. */
++#define PRE_N 4096
++typedef struct {
++    const uint8_t *p;
++    uint32_t n;
++    volatile uint32_t gen; /* the job that wrote it: written last */
++    uint64_t h;
++} PreEnt;
++static PreEnt sPre[3][PRE_N];
++static volatile uint32_t sPreGen[3]; /* the job of each list copy (0: none) */
++static uint32_t sPreSerial;
++static pthread_mutex_t sPreLock = PTHREAD_MUTEX_INITIALIZER;
++static pthread_cond_t sPreCond = PTHREAD_COND_INITIALIZER;
++static struct {
++    const uint32_t *fz;
++    size_t used;
++    int buf, valid;
++    uint32_t gen;
++} sPreJob;
++static int sPreOn = -1;
++static unsigned sPreHit, sPreMiss, sPreMade, sPreChecked, sPreBad;
++static int sPreCheck;
++static void *prehash_thread(void *arg);
++static int prehash_on(void) {
++    if (sPreOn < 0) {
++        extern int Port_ThreadCore0(void *(*fn)(void *), void *arg) __attribute__((weak));
++        extern uint64_t Port_Hash64(const void *src, uint32_t n) __attribute__((weak));
++        sPreOn = Port_ThreadCore0 != NULL && Port_Hash64 != NULL &&
++                 (getenv("BT4_PREHASH") == NULL || atoi(getenv("BT4_PREHASH")) != 0) && Port_ThreadCore0(prehash_thread, NULL);
++        sPreCheck = getenv("BT4_PREHASH_CHECK") != NULL && atoi(getenv("BT4_PREHASH_CHECK")) != 0;
++    }
++    return sPreOn;
++}
++static int prehash_now(void) {
++    static int on = -1;
++    if (on < 0) {
++        on = getenv("BT4_PREHASH") == NULL || atoi(getenv("BT4_PREHASH")) != 1;
++    }
++    return on;
++}
++/* (the game's thread, at a hand-over that waits) */
++static void prehash_post(const uint32_t *fz, size_t used, int buf) {
++    if (!prehash_on() || buf < 0 || buf > 2) {
++        return;
++    }
++    pthread_mutex_lock(&sPreLock);
++    sPreJob.fz = fz;
++    sPreJob.used = used;
++    sPreJob.buf = buf;
++    sPreJob.gen = ++sPreSerial ? sPreSerial : ++sPreSerial;
++    sPreJob.valid = 1;
++    sPreGen[buf] = sPreJob.gen;
++    pthread_cond_signal(&sPreCond);
++    pthread_mutex_unlock(&sPreLock);
++}
++/* (the game's thread, when it is about to write a list copy: the copy's hashes no longer hold) */
++static void prehash_forget(int buf) {
++    if (sPreOn > 0 && buf >= 0 && buf <= 2) {
++        sPreGen[buf] = 0;
++        __sync_synchronize();
++    }
++}
++typedef struct {
++    uint32_t direct, need, cl, wl;    /* vif(): GIF quadwords to come, data words to skip, STCYCL */
++    uint64_t tag_lo;                  /* Gs_Gif(): the tag */
++    uint32_t loops, reg;
++    int buf;
++    uint32_t gen;
++} PreWalk;
++static void prehash_put(PreWalk *w, const uint8_t *p, uint32_t n) {
++    extern uint64_t Port_Hash64(const void *src, uint32_t n) __attribute__((weak));
++    uint32_t i = (uint32_t)(((uintptr_t)p >> 4) * 2654435761u) >> 20, k;
++    uint64_t h = Port_Hash64(p, n);
++    for (k = 0; k < 32; k++, i = (i + 1) & (PRE_N - 1)) {
++        PreEnt *e = &sPre[w->buf][i];
++        if (e->gen != w->gen) {
++            e->gen = 0;
++            __sync_synchronize();
++            e->p = p;
++            e->n = n;
++            e->h = h;
++            __sync_synchronize();
++            e->gen = w->gen;
++            sPreMade++;
++            return;
++        }
++    }
++}
++static void prehash_gif(PreWalk *w, const uint8_t *p, uint32_t qwc) {
++    const uint64_t *q = (const uint64_t *)p;
++    while (qwc != 0) {
++        uint32_t flg, nreg, left, k;
++        if (w->loops == 0) {
++            w->tag_lo = q[0];
++            q += 2;
++            qwc--;
++            w->loops = w->tag_lo & 0x7FFF;
++            w->reg = 0;
++            continue;
++        }
++        flg = (w->tag_lo >> 58) & 3;
++        nreg = (w->tag_lo >> 60) & 15;
++        if (nreg == 0) {
++            nreg = 16;
++        }
++        if (flg == 2 || flg == 3) { /* IMAGE */
++            uint32_t n = w->loops < qwc ? w->loops : qwc;
++            if (n * 16 >= 64) {
++                prehash_put(w, (const uint8_t *)q, n * 16);
++            }
++            q += 2 * n;
++            qwc -= n;
++            w->loops -= n;
++            continue;
++        }
++        left = (w->loops - 1) * nreg + (nreg - w->reg); /* registers still to come */
++        if (flg == 0) { /* PACKED: a quadword each */
++            k = left < qwc ? left : qwc;
++            q += 2 * k;
++            qwc -= k;
++        } else { /* REGLIST: two a quadword */
++            uint32_t qw = (left + 1) / 2;
++            k = qw < qwc ? qw : qwc;
++            q += 2 * k;
++            qwc -= k;
++            k = k * 2 < left ? k * 2 : left;
++        }
++        left -= k;
++        w->loops = (left + nreg - 1) / nreg;
++        w->reg = left % nreg ? nreg - left % nreg : 0;
++    }
++}
++static void prehash_vif(PreWalk *w, const uint32_t *v, uint32_t count) {
++    uint32_t i = 0;
++    while (i < count) {
++        uint32_t code, cmd, num, imm;
++        if (w->direct != 0) {
++            uint32_t qwc = (count - i) / 4 < w->direct ? (count - i) / 4 : w->direct;
++            if (qwc == 0) {
++                break;
++            }
++            prehash_gif(w, (const uint8_t *)&v[i], qwc);
++            i += qwc * 4;
++            w->direct -= qwc;
++            continue;
++        }
++        if (w->need != 0) {
++            uint32_t n = count - i < w->need ? count - i : w->need;
++            i += n;
++            w->need -= n;
++            continue;
++        }
++        code = v[i++];
++        cmd = (code >> 24) & 0x7F;
++        num = (code >> 16) & 0xFF;
++        imm = code & 0xFFFF;
++        switch (cmd) {
++        case 0x01: w->cl = imm & 0xFF; w->wl = (imm >> 8) & 0xFF; break;
++        case 0x20: w->need = 1; break;
++        case 0x30: case 0x31: w->need = 4; break;
++        case 0x4A: w->need = (num ? num : 256) * 2; break;
++        case 0x50: case 0x51: w->direct = imm ? imm : 65536; break;
++        default:
++            if (cmd >= 0x60) { /* (GsVu1_UnpackWords) */
++                uint32_t vn = (cmd >> 2) & 3, vl = cmd & 3, n = num ? num : 256;
++                uint32_t bits = vn == 3 && vl == 3 ? 16 : (32u >> vl) * (vn + 1);
++                if (w->wl > w->cl && w->wl != 0) {
++                    n = w->cl * (n / w->wl) + (n % w->wl > w->cl ? w->cl : n % w->wl);
++                }
++                w->need = (n * bits + 31) / 32;
++            }
++            break;
++        }
++    }
++}
++static void *prehash_thread(void *arg) {
++    (void)arg;
++    for (;;) {
++        PreWalk w;
++        const uint32_t *fz;
++        size_t used, at = 0;
++        pthread_mutex_lock(&sPreLock);
++        while (!sPreJob.valid) {
++            pthread_cond_wait(&sPreCond, &sPreLock);
++        }
++        fz = sPreJob.fz;
++        used = sPreJob.used;
++        memset(&w, 0, sizeof w);
++        w.buf = sPreJob.buf;
++        w.gen = sPreJob.gen;
++        w.cl = w.wl = 4;
++        sPreJob.valid = 0;
++        pthread_mutex_unlock(&sPreLock);
++        while (at < used && sPreGen[w.buf] == w.gen) { /* (as run_frozen) */
++            const uint32_t *b = fz + at;
++            const uint32_t *data;
++            if (b[7] == 1) { /* (data where the game keeps it: may change; the walk stops) */
++                break;
++            }
++            data = b[7] == 2 ? (const uint32_t *)((const uint8_t *)fz + b[6]) : (const uint32_t *)((const uint8_t *)(b + 8) + b[6]);
++            if (b[1]) {
++                prehash_vif(&w, b + 4, 2);
++            }
++            prehash_vif(&w, data, b[0] * 4);
++            at += b[7] == 2 ? 8 : 8 + (size_t)((b[6] + b[0] * 16 + 31) & ~31u) / 4;
++        }
++    }
++    return NULL;
++}
++/* (the render thread: the hash of the n bytes at p, if the helper took it) */
++static int prehash_find(const uint8_t *p, uint32_t n, uint64_t *h) {
++    uint32_t gen, i, k;
++    int buf = sRunBuf;
++    if (sPreOn <= 0 || buf < 0 || buf > 2 || sRunFz == NULL || !pthread_equal(pthread_self(), sThread)) {
++        return 0;
++    }
++    gen = sPreGen[buf];
++    if (gen == 0) {
++        return 0;
++    }
++    i = (uint32_t)(((uintptr_t)p >> 4) * 2654435761u) >> 20;
++    for (k = 0; k < 32; k++, i = (i + 1) & (PRE_N - 1)) {
++        PreEnt *e = &sPre[buf][i];
++        if (e->gen != gen) {
++            continue;
++        }
++        __sync_synchronize();
++        if (e->p == p && e->n == n) {
++            uint64_t v = e->h;
++            __sync_synchronize();
++            if (e->gen == gen) {
++                *h = v;
++                sPreHit++;
++                if (sPreCheck) { /* (BT4_PREHASH_CHECK=1: each one taken again here and compared) */
++                    extern uint64_t Port_Hash64(const void *src, uint32_t n) __attribute__((weak));
++                    sPreChecked++;
++                    if (Port_Hash64(p, n) != v) {
++                        sPreBad++;
++                    }
++                }
++                return 1;
++            }
++        }
++    }
++    sPreMiss++;
++    return 0;
++}
++
+ static int ahead_on(void) {
+     if (sAhead < 0) {
+         sAhead = getenv("BT4_LIST_AHEAD") != NULL && atoi(getenv("BT4_LIST_AHEAD")) != 0;
+@@ -3010,6 +3270,7 @@
+             }
+             for (sFzCur = 0; sFzCur < 2 && (sFzCur == sRunBuf || sFzCur == sHeldBuf); sFzCur++) {
+             } /* (the copy not being read nor held) */
++            prehash_forget(sFzCur);
+             pthread_mutex_unlock(&sLock);
+         } else {
+             render_wait(); /* the previous list must be finished before this one starts (the PS2's sceGsSyncPath) */
+@@ -3137,6 +3398,11 @@
+             most = sFrozenUsed > most ? sFrozenUsed : most;
+             sum += sFrozenUsed;
+             if (++n == 300) {
++                if (sPreOn > 0) {
++                    fprintf(stderr, "prehash: %u hashed ahead, %u found, %u not found; %u checked, %u differed\n", sPreMade, sPreHit,
++                            sPreMiss, sPreChecked, sPreBad);
++                    sPreMade = sPreHit = sPreMiss = 0;
++                }
+                 fprintf(stderr, "freeze: lists of %u KB on average, %u KB at most; %u %% of the blocks' bytes not copied again (the same data earlier in the list)\n",
+                         (unsigned)(sum * 4 / n >> 10), (unsigned)(most * 4 >> 10),
+                         (unsigned)(sDedupBytes ? sDedupSaved * 100u / sDedupBytes : 0));
+@@ -3155,6 +3421,7 @@
+                 sPendList.buf = sFzCur;
+                 sPendList.used = sFrozenUsed;
+                 sPendList.valid = 1;
++                prehash_post(sFzAl[sFzCur], sFrozenUsed, sFzCur);
+                 sPendRegFrom = sPendRegN;
+                 Port_TL(36, sPendRegN); /* (the writes queued so far come before it) */
+                 pthread_mutex_unlock(&sLock);
+@@ -3164,6 +3431,9 @@
+             sRunFz = sFrozen;
+             sRunUsed = sFrozenUsed;
+             pthread_mutex_unlock(&sLock);
++            if (prehash_now()) { /* (also a list the render thread starts at once; BT4_PREHASH=1: only those that wait) */
++                prehash_post(sFrozen, sFrozenUsed, sFzCur);
++            }
+         }
+         render_post(2, tadr, tte);
+     }

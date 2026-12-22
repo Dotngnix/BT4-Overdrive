@@ -1,0 +1,857 @@
+WiiU-PORT-LAB: bt4 wiiu: the chain cache: models' chains recorded once, replayed with their vertices kept in a GPU ring
+Measured (BT4_CHAIN_STATS): 99 % of a list's DMA CALLs find the same chain bytes as the call before.
+Demo pairing 1 on the console: ~17.2 -> ~21.4 pictures/s; BT4_CHAIN_CHECK=1 found no replayed chain that differed.
+
+--- a/port/src/gs/gs_core.c
++++ b/port/src/gs/gs_core.c
+@@ -1973,16 +1973,18 @@
+ /* One run of VIF data (32-bit words): GIF data (DIRECT) goes to the GS, everything else to VU1 (gs_vu1.c).
+    A command's data may continue in the next run (the command word often sits in the DMA tag, its data behind):
+    DIRECT data is passed on as it comes, the data of the other commands is collected first. */
++static uint32_t sVif_direct;                          /* quadwords of GIF data still to come */
++static uint32_t sVif_pend, sVif_need, sVif_have, sVif_buf[2048]; /* a command waiting for `need` words of data */
++static int vif_idle(void) { return sVif_direct == 0 && sVif_need == 0; }
++void GsVu1_CcSpoil(void);
+ static void vif(const uint32_t *w, uint32_t count) {
+-    static uint32_t direct;                    /* quadwords of GIF data still to come */
+-    static uint32_t pend, need, have, buf[2048]; /* a command waiting for `need` words of data */
+     uint32_t i = 0;
+ 
+     while (i < count) {
+         uint32_t code, cmd, num, imm;
+ 
+-        if (direct != 0) {
+-            uint32_t qwc = (count - i) / 4 < direct ? (count - i) / 4 : direct;
++        if (sVif_direct != 0) {
++            uint32_t qwc = (count - i) / 4 < sVif_direct ? (count - i) / 4 : sVif_direct;
+             if (qwc == 0) {
+                 break; /* misaligned run: drop it */
+             }
+@@ -1997,40 +1999,40 @@
+                 Gs_Gif((const uint8_t *)&w[i], qwc);
+             }
+             i += qwc * 4;
+-            direct -= qwc;
++            sVif_direct -= qwc;
+             continue;
+         }
+-        if (need != 0 && have == 0 && count - i >= need && need <= 2048) {
+-            /* The command's data is all here, which is the usual case: used where it lies. (Copying it to `buf`
++        if (sVif_need != 0 && sVif_have == 0 && count - i >= sVif_need && sVif_need <= 2048) {
++            /* The command's data is all here, which is the usual case: used where it lies. (Copying it to `sVif_buf`
+                first was a fifth of all the copying of a frame; the vertex data is copied again by the unpack.) */
+             const uint32_t *b = &w[i];
+-            uint32_t c = (pend >> 24) & 0x7F, pn = (pend >> 16) & 0xFF;
++            uint32_t c = (sVif_pend >> 24) & 0x7F, pn = (sVif_pend >> 16) & 0xFF;
+             if (c == 0x20) { GsVu1_SetMask(b[0]); }
+             else if (c == 0x30) { GsVu1_SetRow(b); }
+             else if (c == 0x31) { GsVu1_SetCol(b); }
+-            else if (c == 0x4A) { GsVu1_Program(pend & 0xFFFF, b, need); }
+-            else { RS0(); if (!GsVu1_UnpackLazy(c, pn, pend & 0xFFFF, b)) { GsVu1_Unpack(c, pn, pend & 0xFFFF, b); } RS1(1); if (rs0_) { sUnpWords[c & 0x1F] += need; sUnpCount[c & 0x1F]++; sUnpNum[c & 0x1F] += pn; } }
+-            i += need;
+-            need = 0;
++            else if (c == 0x4A) { GsVu1_Program(sVif_pend & 0xFFFF, b, sVif_need); }
++            else { RS0(); if (!GsVu1_UnpackLazy(c, pn, sVif_pend & 0xFFFF, b)) { GsVu1_Unpack(c, pn, sVif_pend & 0xFFFF, b); } RS1(1); if (rs0_) { sUnpWords[c & 0x1F] += sVif_need; sUnpCount[c & 0x1F]++; sUnpNum[c & 0x1F] += pn; } }
++            i += sVif_need;
++            sVif_need = 0;
+             continue;
+         }
+-        if (need != 0) {
+-            uint32_t n = count - i < need - have ? count - i : need - have;
+-            if (have + n <= 2048) {
+-                memcpy(&buf[have], &w[i], n * 4);
++        if (sVif_need != 0) {
++            uint32_t n = count - i < sVif_need - sVif_have ? count - i : sVif_need - sVif_have;
++            if (sVif_have + n <= 2048) {
++                memcpy(&sVif_buf[sVif_have], &w[i], n * 4);
+             }
+-            have += n;
++            sVif_have += n;
+             i += n;
+-            if (have == need) {
+-                uint32_t c = (pend >> 24) & 0x7F, pn = (pend >> 16) & 0xFF;
+-                if (need <= 2048) {
+-                    if (c == 0x20) { GsVu1_SetMask(buf[0]); }
+-                    else if (c == 0x30) { GsVu1_SetRow(buf); }
+-                    else if (c == 0x31) { GsVu1_SetCol(buf); }
+-                    else if (c == 0x4A) { GsVu1_Program(pend & 0xFFFF, buf, need); }
+-                    else { RS0(); GsVu1_Unpack(c, pn, pend & 0xFFFF, buf); RS1(1); if (rs0_) { sUnpWords[c & 0x1F] += need; sUnpCount[c & 0x1F]++; sUnpNum[c & 0x1F] += pn; } }
++            if (sVif_have == sVif_need) {
++                uint32_t c = (sVif_pend >> 24) & 0x7F, pn = (sVif_pend >> 16) & 0xFF;
++                if (sVif_need <= 2048) {
++                    if (c == 0x20) { GsVu1_SetMask(sVif_buf[0]); }
++                    else if (c == 0x30) { GsVu1_SetRow(sVif_buf); }
++                    else if (c == 0x31) { GsVu1_SetCol(sVif_buf); }
++                    else if (c == 0x4A) { GsVu1_Program(sVif_pend & 0xFFFF, sVif_buf, sVif_need); }
++                    else { RS0(); GsVu1_Unpack(c, pn, sVif_pend & 0xFFFF, sVif_buf); RS1(1); if (rs0_) { sUnpWords[c & 0x1F] += sVif_need; sUnpCount[c & 0x1F]++; sUnpNum[c & 0x1F] += pn; } }
+                 }
+-                need = have = 0;
++                sVif_need = sVif_have = 0;
+             }
+             continue;
+         }
+@@ -2039,7 +2041,7 @@
+         num = (code >> 16) & 0xFF;
+         imm = code & 0xFFFF;
+         sStat[1]++;
+-        pend = code;
++        sVif_pend = code;
+         if (sDumpFrame == (int)sFrame && cmd != 0 && cmd != 0x50) {
+             fprintf(stderr, "  vif %02x num %3u imm %04x\n", cmd, num, imm);
+         }
+@@ -2058,13 +2060,13 @@
+             }
+             break;
+         }
+-        case 0x20: need = 1; break;
+-        case 0x30: case 0x31: need = 4; break;
+-        case 0x4A: need = (num ? num : 256) * 2; break;
+-        case 0x50: case 0x51: direct = imm ? imm : 65536; break;
++        case 0x20: sVif_need = 1; break;
++        case 0x30: case 0x31: sVif_need = 4; break;
++        case 0x4A: sVif_need = (num ? num : 256) * 2; break;
++        case 0x50: case 0x51: sVif_direct = imm ? imm : 65536; GsVu1_CcSpoil(); break;
+         default:
+             if (cmd >= 0x60) {
+-                need = GsVu1_UnpackWords(cmd, num);
++                sVif_need = GsVu1_UnpackWords(cmd, num);
+             }
+             break;
+         }
+@@ -4209,6 +4211,289 @@
+     sFrozenUsed += need;
+ }
+ 
++/* WiiU-PORT-LAB: BT4_CHAIN_STATS=1 (measurement for a native model renderer): the DMA CALLs of each list at depth 0
++   and the blocks up to their RET, every 60 lists in err.txt: calls and bytes a list, the share of them whose chain
++   (by address) had the same content (a hash of every tag and data) the last time it was called, and the render
++   thread's time inside those chains against the whole walk. */
++#define CS_SLOTS 4096
++static struct { uint32_t addr; uint64_t hash; uint32_t list; } sCs[CS_SLOTS];
++static uint64_t sCsNs[2], sCsBytes, sCsBig;
++static uint32_t sCsCalls, sCsSame, sCsNew, sCsLists, sCsBlocks;
++static int cs_on(void) {
++    static int on = -1;
++    if (on < 0) {
++        on = getenv("BT4_CHAIN_STATS") != NULL && atoi(getenv("BT4_CHAIN_STATS")) != 0;
++    }
++    return on;
++}
++static uint64_t cs_mix(uint64_t h, const uint32_t *w, uint32_t n) {
++    uint32_t i;
++    for (i = 0; i < n; i++) {
++        h = (h ^ w[i]) * 0x100000001B3ull;
++    }
++    return h;
++}
++static void cs_end(uint32_t addr, uint64_t h) {
++    uint32_t slot = (addr * 2654435761u) >> 20 & (CS_SLOTS - 1), k;
++    for (k = 0; k < 16; k++) {
++        uint32_t i = (slot + k) & (CS_SLOTS - 1);
++        if (sCs[i].addr == addr) {
++            if (sCs[i].hash == h) sCsSame++; else sCsNew++;
++            sCs[i].hash = h;
++            sCs[i].list = sCsLists;
++            return;
++        }
++        if (sCs[i].addr == 0) {
++            sCs[i].addr = addr;
++            sCs[i].hash = h;
++            sCs[i].list = sCsLists;
++            sCsNew++;
++            return;
++        }
++    }
++    sCsNew++;
++}
++static void cs_report(void) {
++    if (++sCsLists % 60 == 0) {
++        fprintf(stderr, "chain stats (a list): %u calls, %u blocks, %llu KB (%llu KB in blocks read in place); same content as last call %u %%, new or changed %u; render time in chains %llu us of %llu us\n",
++                sCsCalls / 60, sCsBlocks / 60, (unsigned long long)(sCsBytes / 60 / 1024), (unsigned long long)(sCsBig / 60 / 1024),
++                sCsCalls ? (unsigned)(100ull * sCsSame / sCsCalls) : 0, sCsNew / 60, (unsigned long long)(sCsNs[0] / 60000), (unsigned long long)(sCsNs[1] / 60000));
++        sCsCalls = sCsSame = sCsNew = sCsBlocks = 0;
++        sCsBytes = sCsBig = 0;
++        sCsNs[0] = sCsNs[1] = 0;
++    }
++}
++
++/* WiiU-PORT-LAB: the chain cache (gs_vu1.c, BT4_CHAIN_CACHE=0: off). At each DMA CALL of a list, after the call's own
++   data (the constants, MSCALF, BASE, OFFSET), the called chain's blocks up to its RET are looked at without being
++   walked: the fingerprint is their tags and three quadwords of each (the first, the middle and the last). A chain
++   kept for that address, program and double-buffer state with the same fingerprint, whose vertices are still in
++   the ring, is replayed instead of walked; one walked in a drawn list is recorded. The game's model data does not
++   change while it is loaded (BT4_CHAIN_STATS: 99 % of the calls of the demo fight found the same bytes as the call
++   before); a model loaded in its place has other tags and vertices. BT4_CHAIN_CHECK=1: every replayed chain is
++   hashed whole too and compared with its hash when it was recorded (the count of those that differed, in err.txt). */
++typedef struct {
++    uint32_t addr, prog, state, nblk;
++    uint64_t fp, full;
++    void *ev;
++    int n, fails;
++    uint32_t poolAt, cycle;
++} CcEnt;
++#define CC_SLOTS 4096
++static CcEnt sCcTab[CC_SLOTS];
++static unsigned sCcHit, sCcRecs, sCcRecBad, sCcStale, sCcFpBad, sCcLists, sCcCheckBad, sCcSkipQw;
++extern unsigned GsVu1_ProgSize(void);
++extern uint32_t GsVu1_CcState(void);
++extern int GsVu1_CcBegin(void);
++extern int GsVu1_CcEnd(void **events, uint32_t *poolFirst, uint32_t *cycle);
++extern int GsVu1_CcFresh(uint32_t poolFirst);
++extern void GsVu1_CcFrame(void);
++extern void GsVu1_CcReplay(const void *events, int n, uint32_t cycle);
++static int cc_on(void) {
++    static int on = -1;
++    if (on < 0) {
++        extern float *Port_VuPool(uint32_t *verts) __attribute__((weak));
++        on = Port_VuPool != NULL && (getenv("BT4_CHAIN_CACHE") == NULL || atoi(getenv("BT4_CHAIN_CACHE")) != 0) &&
++             (getenv("BT4_VU_PIPE") == NULL || atoi(getenv("BT4_VU_PIPE")) == 0) && getenv("BT3_VU_INTERP") == NULL;
++        if (on) {
++            fprintf(stderr, "bt4: chain cache on (BT4_CHAIN_CACHE)\n");
++        }
++    }
++    return on;
++}
++static int cc_check(void) {
++    static int on = -1;
++    if (on < 0) {
++        on = getenv("BT4_CHAIN_CHECK") != NULL && atoi(getenv("BT4_CHAIN_CHECK")) != 0;
++    }
++    return on;
++}
++/* (a frozen block's data and the step to the next block, as run_frozen) */
++static const uint32_t *fz_block(const uint32_t *fz, const uint32_t *b, size_t *step) {
++    if (b[7] == 2) {
++        *step = 8;
++        return (const uint32_t *)((const uint8_t *)fz + b[6]);
++    }
++    if (b[7] == 1) {
++        *step = 8;
++        return (const uint32_t *)(uintptr_t)b[6];
++    }
++    *step = 8 + (size_t)((b[6] + b[0] * 16 + 31) & ~31u) / 4;
++    return (const uint32_t *)((const uint8_t *)(b + 8) + b[6]);
++}
++static inline uint64_t cc_mix(uint64_t h, const uint32_t *w, uint32_t n) {
++    uint32_t i;
++    for (i = 0; i < n; i++) {
++        h = (h ^ w[i]) * 0x100000001B3ull;
++        h ^= h >> 29;
++    }
++    return h;
++}
++/* (the chain from `at` (the block after the CALL) to its RET: the offset after the RET, its fingerprint and blocks;
++   0 when it is not a chain the cache takes: another CALL inside, an END, more than 64 blocks) */
++static size_t cc_scan(const uint32_t *fz, size_t at, size_t used, uint64_t *fp, uint32_t *nblk, uint32_t *qw) {
++    uint64_t h = 0xCBF29CE484222325ull;
++    uint32_t k;
++    *qw = 0;
++    for (k = 0; k < 64 && at < used; k++) {
++        const uint32_t *b = fz + at, *d;
++        uint32_t id = (b[2] >> 28) & 7, q = b[0];
++        size_t step;
++        if (id == 5 || id == 0 || id == 7) {
++            return 0;
++        }
++        d = fz_block(fz, b, &step);
++        h = cc_mix(h, b, 6); /* (qwc, tte, the tag) */
++        if (q != 0) {
++            h = cc_mix(h, d, 4);
++            h = cc_mix(h, d + (q / 2) * 4, 4);
++            h = cc_mix(h, d + (q - 1) * 4, 4);
++        }
++        *qw += q;
++        at += step;
++        if (id == 6) {
++            *fp = h;
++            *nblk = k + 1;
++            return at;
++        }
++    }
++    return 0;
++}
++static uint64_t cc_full(const uint32_t *fz, size_t at, size_t end) {
++    uint64_t h = 0x84222325CBF29CE4ull;
++    while (at < end) {
++        const uint32_t *b = fz + at, *d;
++        size_t step;
++        d = fz_block(fz, b, &step);
++        h = cc_mix(cc_mix(h, b, 6), d, b[0] * 4);
++        at += step;
++    }
++    return h;
++}
++static CcEnt *cc_find(uint32_t addr, uint32_t prog, uint32_t state, int make) {
++    uint32_t slot = ((addr >> 4) * 2654435761u ^ prog * 40503u ^ state * 2246822519u) & (CC_SLOTS - 1), k;
++    for (k = 0; k < 8; k++) {
++        CcEnt *e = &sCcTab[(slot + k) & (CC_SLOTS - 1)];
++        if (e->addr == addr && e->prog == prog && e->state == state) {
++            return e;
++        }
++        if (e->addr == 0) {
++            if (!make) {
++                return NULL;
++            }
++            e->addr = addr;
++            e->prog = prog;
++            e->state = state;
++            return e;
++        }
++    }
++    if (!make) {
++        return NULL;
++    }
++    {   /* (full: the first slot is taken over) */
++        CcEnt *e = &sCcTab[slot];
++        free(e->ev);
++        memset(e, 0, sizeof *e);
++        e->addr = addr;
++        e->prog = prog;
++        e->state = state;
++        return e;
++    }
++}
++/* (run_frozen, at a depth-0 CALL whose own data has been walked: the offset to go on from when the chain was
++   replayed or recorded here, else 0) */
++static size_t cc_call(const uint32_t *fz, size_t at, size_t used, uint32_t addr) {
++    uint64_t fp;
++    uint32_t nblk, qw, prog, state;
++    size_t end;
++    CcEnt *e;
++    if (!vif_idle() || addr == 0) {
++        return 0;
++    }
++    end = cc_scan(fz, at, used, &fp, &nblk, &qw);
++    if (end == 0) {
++        return 0;
++    }
++    prog = GsVu1_ProgSize();
++    state = GsVu1_CcState();
++    e = cc_find(addr, prog, state, 0);
++    if (e != NULL && e->ev != NULL) {
++        if (e->fp == fp && e->nblk == nblk && GsVu1_CcFresh(e->poolAt)) {
++            if (cc_check() && cc_full(fz, at, end) != e->full) {
++                sCcCheckBad++;
++            }
++            GsVu1_CcReplay(e->ev, e->n, e->cycle);
++            sCcHit++;
++            sCcSkipQw += qw;
++            return end;
++        }
++        if (e->fp != fp || e->nblk != nblk) {
++            sCcFpBad++;
++        } else {
++            sCcStale++;
++        }
++        free(e->ev);
++        e->ev = NULL;
++        e->fails = 0;
++    }
++    if (e != NULL && e->fails >= 4) {
++        return 0;
++    }
++    if (!GsVu1_CcBegin()) {
++        return 0;
++    }
++    {
++        size_t a = at;
++        void *ev = NULL;
++        uint32_t poolAt = 0, cycle = 0;
++        int n;
++        while (a < end) {
++            const uint32_t *b = fz + a, *d;
++            size_t step;
++            d = fz_block(fz, b, &step);
++            chain_block(b + 2, d, b[0], (int)b[1]);
++            a += step;
++        }
++        n = GsVu1_CcEnd(&ev, &poolAt, &cycle);
++        if (n > 0 && !vif_idle()) {
++            free(ev);
++            n = -1;
++        }
++        e = cc_find(addr, prog, state, 1);
++        if (n > 0) {
++            e->ev = ev;
++            e->n = n;
++            e->fp = fp;
++            e->nblk = nblk;
++            e->poolAt = poolAt;
++            e->cycle = cycle;
++            e->full = cc_check() ? cc_full(fz, at, end) : 0;
++            sCcRecs++;
++        } else {
++            e->fails++;
++            sCcRecBad++;
++        }
++    }
++    return end;
++}
++static void cc_report(void) {
++    static int trace = -1;
++    if (trace < 0) {
++        trace = getenv("BT4_CHAIN_TRACE") != NULL && atoi(getenv("BT4_CHAIN_TRACE")) != 0;
++    }
++    if (trace && sCcLists < 3000 && sCcLists % 10 == 0) { /* (BT4_CHAIN_TRACE=1: a heartbeat, to see where a hang was) */
++        fprintf(stderr, "cc list %u: picture %d, %u replayed, %u recorded, %u not recordable so far\n", sCcLists, !gVuNoPicture, sCcHit, sCcRecs, sCcRecBad);
++    }
++    if (++sCcLists % 60 == 0) {
++        fprintf(stderr, "chain cache (a list): %u replayed (%u KB not walked), %u recorded, %u not recordable, %u changed, %u stale%s",
++                sCcHit / 60, sCcSkipQw / 60 / 64, sCcRecs / 60, sCcRecBad / 60, sCcFpBad, sCcStale, cc_check() ? "" : "\n");
++        if (cc_check()) {
++            fprintf(stderr, "; check: %u differed\n", sCcCheckBad);
++        }
++        sCcHit = sCcRecs = sCcRecBad = sCcFpBad = sCcStale = sCcSkipQw = 0;
++    }
++}
++
+ static void run_frozen(void) {
+     size_t at = 0;
+     extern void GsGpu_ListStart(void); /* gs_draw.c: BT3_DRAW_LOG times a picture from here */
+@@ -4232,20 +4517,76 @@
+     } else {
+         gVuNoPicture = GS_NO_PICTURE;
+     }
++    int ccOn = cc_on(), csOn = !ccOn && cs_on(), csDepth = 0;
++    if (ccOn) {
++        GsVu1_CcFrame();
++    }
++    uint32_t csAddr = 0;
++    uint64_t csHash = 0, csT0 = 0, csW0 = csOn ? now_ns() : 0, csHashNs = 0, csHashAt0 = 0;
+     while (at < used) {
+-        const uint32_t *b = fz + at;
++        const uint32_t *b = fz + at, *data;
++        size_t step;
+         if (b[7] == 2) { /* (the same data as an earlier block of this list: its copy) */
+-            chain_block(b + 2, (const uint32_t *)((const uint8_t *)fz + b[6]), b[0], (int)b[1]);
+-            at += 8;
+-            continue;
++            data = (const uint32_t *)((const uint8_t *)fz + b[6]);
++            step = 8;
++        } else if (b[7] == 1) { /* (read where the game keeps it) */
++            data = (const uint32_t *)(uintptr_t)b[6];
++            step = 8;
++        } else {
++            data = (const uint32_t *)((const uint8_t *)(b + 8) + b[6]);
++            step = 8 + (size_t)((b[6] + b[0] * 16 + 31) & ~31u) / 4;
+         }
+-        if (b[7] == 1) { /* (read where the game keeps it) */
+-            chain_block(b + 2, (const uint32_t *)(uintptr_t)b[6], b[0], (int)b[1]);
+-            at += 8;
++        if (ccOn && ((b[2] >> 28) & 7) == 5) {
++            size_t end;
++            chain_block(b + 2, data, b[0], (int)b[1]); /* (the call's own data: constants, MSCALF) */
++            at += step;
++            end = cc_call(fz, at, used, b[3]);
++            if (end != 0) {
++                at = end;
++            }
+             continue;
+         }
+-        chain_block(b + 2, (const uint32_t *)((const uint8_t *)(b + 8) + b[6]), b[0], (int)b[1]);
+-        at += 8 + (size_t)((b[6] + b[0] * 16 + 31) & ~31u) / 4;
++        if (csOn) {
++            uint32_t id = (b[2] >> 28) & 7;
++            if (csDepth > 0) {
++                sCsBlocks++;
++                sCsBytes += b[0] * 16u;
++                sCsBig += b[7] == 1 ? b[0] * 16u : 0;
++                uint64_t h0 = now_ns();
++                csHash = cs_mix(cs_mix(csHash, b + 2, 4), data, b[0] * 4);
++                csHashNs += now_ns() - h0; /* (left out of the times below) */
++            }
++            if (id == 5) {
++                if (csDepth++ == 0) {
++                    csAddr = b[3];
++                    csHash = 0xCBF29CE484222325ull;
++                    sCsCalls++;
++                    chain_block(b + 2, data, b[0], (int)b[1]); /* (the call's own data: constants, MSCALF) */
++                    at += step;
++                    csT0 = now_ns();
++                    csHashAt0 = csHashNs;
++                    continue;
++                }
++            } else if (id == 6 && csDepth > 0 && --csDepth == 0) {
++                chain_block(b + 2, data, b[0], (int)b[1]);
++                at += step;
++                sCsNs[0] += now_ns() - csT0 - (csHashNs - csHashAt0);
++                cs_end(csAddr, csHash);
++                continue;
++            }
++        }
++        chain_block(b + 2, data, b[0], (int)b[1]);
++        at += step;
++    }
++    if (ccOn) {
++        cc_report();
++    }
++    if (csOn) {
++        if (csDepth > 0) {
++            sCsNs[0] += now_ns() - csT0;
++        }
++        sCsNs[1] += now_ns() - csW0 - csHashNs;
++        cs_report();
+     }
+     chain_end();
+ }
+--- a/port/src/gs/gs_vu1.c
++++ b/port/src/gs/gs_vu1.c
+@@ -157,6 +157,150 @@
+ static unsigned sStatRuns, sStatInstr, sStatKicks;
+ static unsigned sProgSize;
+ static unsigned sHle; /* program calls served by shader versions this frame */
++
++/* WiiU-PORT-LAB: the chain cache (BT4_CHAIN_CACHE). The models' chains (a DMA CALL from the game's packet to the
++   model's own data, back with RET) are the same bytes list after list: the stage's and the fighters' meshes, with
++   only the constants (matrices, colours) in the packet that calls them changing. The first time a chain is walked in
++   a drawn list it is recorded: per MSCNT the batch's header quadwords (the GIF tags and TEX0 the shader versions
++   read) and its vertices, which go into a ring in GPU memory (gs_gx2.c Port_VuPool) where they stay. Later lists
++   whose chain has the same fingerprint (gs_core.c) do not walk it: per MSCNT the header is written where the batch's
++   unpack would have put it and the program is called as before, its draw taking the vertices from the ring. The
++   unpacks of the batches (~10 ms of a drawn list on the console) and the copies of their vertices into the frame's
++   array are gone; a list that is not drawn only flips the double buffer, as it did after the unpacks. A chain that
++   does anything else (other VIF registers, a GIF packet of its own, a program the shader versions do not serve, an
++   interpreted batch) is not recorded. */
++static int sCcRec, sCcBad, sCcGot;
++int gVuPoolBase = -1;                       /* (gs_draw.c) the batch's vertices are in the ring from this vertex */
++extern float *Port_VuPool(uint32_t *verts) __attribute__((weak));
++extern void Port_VuPoolDirty(uint32_t first, uint32_t n) __attribute__((weak));
++extern void Port_CopyFresh(void *dst, const void *src, uint32_t n) __attribute__((weak));
++#define CC_EV_MAX 64
++#define CC_HDR_MAX 5
++typedef struct { uint8_t hdr; uint8_t pad[3]; int32_t pool; uint8_t data[CC_HDR_MAX * 16]; } CcEv;
++static CcEv sCcEv[CC_EV_MAX];
++static int sCcN;
++static float *sPool;
++static uint32_t sPoolCap, sPoolHead, sPoolFrameUsed; /* (vertices; sPoolHead counts every vertex ever written) */
++static uint32_t sCcStartTops, sCcStartCl, sCcStartWl;
++
++/* (the shader versions, recording: the batch's header and vertices) */
++static void cc_batch(uint32_t top, uint32_t hdr, const float *v, uint32_t count) {
++    uint32_t at;
++    if (!sCcRec) {
++        return;
++    }
++    if (sCcGot || sCcN == CC_EV_MAX || hdr > CC_HDR_MAX) {
++        sCcBad = 1;
++        return;
++    }
++    sCcGot = 1;
++    if (sPool == NULL) {
++        sPool = Port_VuPool != NULL ? Port_VuPool(&sPoolCap) : NULL;
++        if (sPool == NULL) {
++            sCcBad = 1;
++            return;
++        }
++    }
++    if (count > 4096 || sPoolFrameUsed + count > sPoolCap / 8) { /* (a frame's share of the ring: see Port_VuPool) */
++        sCcBad = 1;
++        return;
++    }
++    at = sPoolHead % sPoolCap;
++    if (at + count > sPoolCap) { /* (a batch is never split: the rest of the ring is skipped) */
++        sPoolHead += sPoolCap - at;
++        sPoolFrameUsed += sPoolCap - at;
++        at = 0;
++        if (sPoolFrameUsed + count > sPoolCap / 8) {
++            sCcBad = 1;
++            return;
++        }
++    }
++    if (Port_CopyFresh != NULL) {
++        Port_CopyFresh(&sPool[at * 12], v, count * 48);
++    } else {
++        memcpy(&sPool[at * 12], v, count * 48);
++    }
++    if (Port_VuPoolDirty != NULL) {
++        Port_VuPoolDirty(at, count);
++    }
++    sPoolHead += count;
++    sPoolFrameUsed += count;
++    sCcEv[sCcN].hdr = (uint8_t)hdr;
++    sCcEv[sCcN].pool = (int32_t)at;
++    memcpy(sCcEv[sCcN].data, &vu.mem[top * 16], hdr * 16);
++    sCcN++;
++    gVuPoolBase = (int)at;
++}
++/* (recording: an MSCNT that draws nothing, served as such) */
++static void cc_none(void) {
++    if (sCcRec) {
++        if (sCcGot || sCcN == CC_EV_MAX) {
++            sCcBad = 1;
++            return;
++        }
++        sCcGot = 1;
++        sCcEv[sCcN].hdr = 0;
++        sCcEv[sCcN].pool = -1;
++        sCcN++;
++    }
++}
++unsigned GsVu1_ProgSize(void) { return sProgSize; }
++uint32_t GsVu1_CcState(void) { return vu.tops | vu.dbf << 10 | vu.base << 11 | vu.ofst << 21; }
++/* (gs_core.c: a chain's recording starts; nonzero if it may) */
++int GsVu1_CcBegin(void) {
++    if (sCcRec || VU_NO_PICTURE || !(sProgSize == 127 || sProgSize == 399 || sProgSize == 99 || sProgSize == 101)) {
++        return 0;
++    }
++    sCcRec = 1;
++    sCcBad = 0;
++    sCcN = 0;
++    sCcStartTops = GsVu1_CcState();
++    sCcStartCl = vu.cl;
++    sCcStartWl = vu.wl;
++    return 1;
++}
++void GsVu1_CcSpoil(void) { sCcBad |= sCcRec; }
++/* (the recording ends: the events and the ring's position of the first vertex, for gs_core.c to keep; the number
++   of events, or -1 when the chain cannot be replayed) */
++int GsVu1_CcEnd(void **events, uint32_t *poolFirst, uint32_t *cycle) {
++    int n = sCcN;
++    sCcRec = 0;
++    gVuPoolBase = -1;
++    if (sCcBad || n == 0) {
++        return -1;
++    }
++    *events = malloc((size_t)n * sizeof(CcEv));
++    if (*events == NULL) {
++        return -1;
++    }
++    memcpy(*events, sCcEv, (size_t)n * sizeof(CcEv));
++    *poolFirst = sPoolHead;  /* (the ring's count after the chain: fresh while it has not gone half way round since) */
++    *cycle = (vu.cl != sCcStartCl || vu.wl != sCcStartWl) ? (0x80000000u | vu.cl | vu.wl << 8) : 0;
++    return n;
++}
++/* (a kept recording still has its vertices in the ring) */
++int GsVu1_CcFresh(uint32_t poolFirst) {
++    return sPool != NULL && sPoolHead - poolFirst < sPoolCap / 2;
++}
++/* (a list's start: the share of the ring this frame may take) */
++void GsVu1_CcFrame(void) { sPoolFrameUsed = 0; }
++/* (the chain is replayed) */
++void GsVu1_CcReplay(const void *events, int n, uint32_t cycle) {
++    const CcEv *e = (const CcEv *)events;
++    int k;
++    for (k = 0; k < n; k++) {
++        if (!VU_NO_PICTURE && e[k].hdr != 0) {
++            memcpy(&vu.mem[(vu.tops & 0x3FF) * 16], e[k].data, e[k].hdr * 16u);
++        }
++        gVuPoolBase = e[k].pool;
++        GsVu1_Call(-1);
++    }
++    gVuPoolBase = -1;
++    if (cycle) {
++        vu.cl = cycle & 0xFF;
++        vu.wl = (cycle >> 8) & 0xFF;
++    }
++}
+ static struct { unsigned size, runs, instr, kicks; } sProg[16]; /* per loaded program, this frame */
+ 
+ static inline float clampf(float v) {
+@@ -172,15 +316,16 @@
+ /* ---------------------------------------------------------------------------------------------- VIF1 side */
+ 
+ void GsVu1_SetCycle(uint32_t cl, uint32_t wl) { vu.cl = cl; vu.wl = wl; }
+-void GsVu1_SetBase(uint32_t v) { vu.base = v & 0x3FF; }
+-void GsVu1_SetOffset(uint32_t v) { vu.ofst = v & 0x3FF; vu.dbf = 0; vu.tops = vu.base; }
+-void GsVu1_SetItop(uint32_t v) { vu.itops = v & 0x3FF; }
+-void GsVu1_SetMode(uint32_t v) { vu.mode = v & 3; }
+-void GsVu1_SetMask(uint32_t v) { vu.mask = v; }
+-void GsVu1_SetRow(const uint32_t *v) { memcpy(vu.row, v, 16); }
+-void GsVu1_SetCol(const uint32_t *v) { memcpy(vu.col, v, 16); }
++void GsVu1_SetBase(uint32_t v) { sCcBad |= sCcRec; vu.base = v & 0x3FF; }
++void GsVu1_SetOffset(uint32_t v) { sCcBad |= sCcRec; vu.ofst = v & 0x3FF; vu.dbf = 0; vu.tops = vu.base; }
++void GsVu1_SetItop(uint32_t v) { sCcBad |= sCcRec; vu.itops = v & 0x3FF; }
++void GsVu1_SetMode(uint32_t v) { sCcBad |= sCcRec; vu.mode = v & 3; }
++void GsVu1_SetMask(uint32_t v) { sCcBad |= sCcRec; vu.mask = v; }
++void GsVu1_SetRow(const uint32_t *v) { sCcBad |= sCcRec; memcpy(vu.row, v, 16); }
++void GsVu1_SetCol(const uint32_t *v) { sCcBad |= sCcRec; memcpy(vu.col, v, 16); }
+ 
+ void GsVu1_Program(uint32_t addr, const uint32_t *words, uint32_t count) {
++    sCcBad |= sCcRec;
+     uint32_t i;
+     /* which program is loaded: identified by its size in instructions (an upload at 0 starts a new one) */
+     sProgSize = addr == 0 ? count / 2 : sProgSize + count / 2;
+@@ -621,6 +766,7 @@
+     if (count < 3 || top + 5 + count * 3 > 1024) {
+         return 0;
+     }
++    cc_batch(top, 5, (const float *)&vu.mem[(top + 5) * 16], count);
+     for (layer = 0; layer < 2; layer++) {
+         memcpy(pkt, &vu.mem[top * 16], 16);
+         memcpy(pkt + 16, &vu.mem[(top + 1 + (uint32_t)layer) * 16], 16);
+@@ -679,6 +825,7 @@
+     if (count < 3 || top + 3 + count * 3 > 1024) {
+         return 0;
+     }
++    cc_batch(top, 3, (const float *)&vu.mem[(top + 3) * 16], count);
+     VT(sVstGifNs, VuOut_Gif(&vu.mem[top * 16], 2));
+     VT(sVstRegNs, VuOut_Reg(0, (tag[0] >> 47) & 0x7FF));
+     VT(sVstDrawNs, VuOut_DrawVu4((int)((tag[0] >> 56) & 1), (const float *)&vu.mem[(top + 3) * 16], count, (const float *)vu.mem));
+@@ -707,6 +854,7 @@
+     memcpy(&consts[0], &vu.mem[0], 10 * 16);          /* bones and pivots: as in program 0 */
+     memcpy(&consts[56], &vu.mem[11 * 16], 4 * 16);    /* screen matrix: program 0 has it at 14..17 */
+     memcpy(&consts[88], &vu.mem[10 * 16], 16);        /* colour: program 0's layer 0 colour at 22 */
++    cc_batch(top, 5, (const float *)&vu.mem[(top + 5) * 16], count);
+     VT(sVstGifNs, VuOut_Gif(&vu.mem[top * 16], 2));
+     VT(sVstRegNs, VuOut_Reg(0, (tag[0] >> 47) & 0x7FF)); /* PRIM from the tag */
+     /* the context is the one of the PRIM in force, not the tag's: the shadow passes run with PRMODECONT.AC = 0,
+@@ -769,14 +917,9 @@
+     return 1;
+ }
+ 
++static void call_inner2(int addr);
+ /* MSCAL / MSCALF (addr = instruction address) or MSCNT (addr < 0: continue where the last run stopped). */
+ static void call_inner(int addr) {
+-    static int interp = -1, dump = -1, calls = -1;
+-    if (interp < 0) { /* (read once: getenv walks the whole environment, and this runs for every batch) */
+-        interp = getenv("BT3_VU_INTERP") != NULL;
+-        dump = getenv("BT3_VU_DUMP") != NULL ? atoi(getenv("BT3_VU_DUMP")) : -2;
+-        calls = getenv("BT3_VU_CALLS") != NULL;
+-    }
+     if (!VU_NO_PICTURE) {
+         GsVu1_LazyFlush();
+     }
+@@ -796,6 +939,27 @@
+            by the rest of the list, which is still walked. */
+         return;
+     }
++    if (sCcRec) { /* (a recorded chain: each MSCNT one event, from the shader versions; anything else spoils it) */
++        sCcGot = 0;
++        if (addr >= 0) {
++            sCcBad = 1;
++        }
++        call_inner2(addr);
++        if (!sCcGot) {
++            sCcBad = 1;
++        }
++        gVuPoolBase = -1;
++        return;
++    }
++    call_inner2(addr);
++}
++static void call_inner2(int addr) {
++    static int interp = -1, dump = -1, calls = -1;
++    if (interp < 0) { /* (read once: getenv walks the whole environment, and this runs for every batch) */
++        interp = getenv("BT3_VU_INTERP") != NULL;
++        dump = getenv("BT3_VU_DUMP") != NULL ? atoi(getenv("BT3_VU_DUMP")) : -2;
++        calls = getenv("BT3_VU_CALLS") != NULL;
++    }
+     if (dump != -2 && (int)gGsFrame == dump && sProgSize == 127) {
+         static int shown;
+         if (shown < 3 && addr < 0) {
+@@ -835,6 +999,7 @@
+             return;
+         }
+         if (sP4Batches++ == 0) {  /* the object header: only the clipper used it */
++            cc_none();
+             sHle++;
+             return;
+         }
+--- a/port/src/gs/gs_draw.c
++++ b/port/src/gs/gs_draw.c
+@@ -2428,7 +2428,7 @@
+ /* Two draws can be merged into one call when everything they need is the same. `scissor` is compared as
+    four ints (the scissor a draw has recorded). */
+ static int same_state(const GsDraw *a, const GsDraw *b) {
+-    return !a->native && a->portrait[0] == b->portrait[0] && a->portrait[1] == b->portrait[1] && a->hud == b->hud && a->vu == b->vu && a->wall == b->wall && a->target == b->target && a->tex == b->tex && a->sampler == b->sampler && a->pipeline == b->pipeline &&
++    return !a->native && a->portrait[0] == b->portrait[0] && a->portrait[1] == b->portrait[1] && a->hud == b->hud && a->vu == b->vu && a->pool == b->pool && a->wall == b->wall && a->target == b->target && a->tex == b->tex && a->sampler == b->sampler && a->pipeline == b->pipeline &&
+            memcmp(a->mode, b->mode, sizeof(a->mode)) == 0 && a->misc[0] == b->misc[0] && a->misc[1] == b->misc[1] &&
+            a->misc[2] == b->misc[2] && a->misc[3] == b->misc[3] && a->blendc == b->blendc &&
+            memcmp(a->rect, b->rect, sizeof(a->rect)) == 0 && memcmp(a->orig, b->orig, sizeof(a->orig)) == 0 &&
+@@ -3059,6 +3059,8 @@
+ 
+ /* Vertex program 4 as a shader: one strip of stage geometry (see shaders/vu4.vert). Vertices: position, colour
+    (0..255 floats), texture coordinates, 48 bytes; the screen matrix is VU memory 0..3. */
++extern int gVuPoolBase; /* (gs_vu1.c: the chain cache) */
++
+ void GsGpu_DrawVu4(int ctx, const float *vertices, uint32_t count, const float *consts) {
+     if (GS_NO_PICTURE) { /* a frame that is only being re-run, or one that is skipped: nothing is drawn */
+         return;
+@@ -3068,7 +3070,7 @@
+     float us, vs;
+     uint32_t i, k;
+ 
+-    if (count < 3 || gsVuVertCount + count > MAX_VU_VERTS || gsVuIdxCount + (count - 2) * 3 > MAX_VU_IDX || gsDrawCount == MAX_DRAWS ||
++    if (count < 3 || (gVuPoolBase < 0 && gsVuVertCount + count > MAX_VU_VERTS) || gsVuIdxCount + (count - 2) * 3 > MAX_VU_IDX || gsDrawCount == MAX_DRAWS ||
+         gsVuUniCount == MAX_VU_UNIFORMS) {
+         return;
+     }
+@@ -3085,7 +3087,7 @@
+     d.vu = 2;
+     d.first = gsVuIdxCount;
+     {   /* (locals: see GsGpu_DrawVu6) */
+-        uint32_t *ix = gsVuIdx, n = gsVuIdxCount, v0 = gsVuVertCount;
++        uint32_t *ix = gsVuIdx, n = gsVuIdxCount, v0 = gVuPoolBase >= 0 ? (uint32_t)gVuPoolBase : gsVuVertCount;
+         extern void Port_ClaimFresh(void *dst, uint32_t n) __attribute__((weak)); /* (wiiu/upload_rt.c) */
+         if (Port_ClaimFresh != NULL) {
+             Port_ClaimFresh(&ix[n], (count - 2) * 3 * 4); /* (the lines the triangles fill whole: not read first) */
+@@ -3099,7 +3101,8 @@
+         gsVuIdxCount = n;
+     }
+     d.count = gsVuIdxCount - d.first;
+-    {   /* WiiU-PORT-LAB: on the Wii U into the frame's array without reading its lines first (wiiu/upload_rt.c):
++    d.pool = gVuPoolBase >= 0;
++    if (!d.pool) {   /* WiiU-PORT-LAB: on the Wii U into the frame's array without reading its lines first (wiiu/upload_rt.c):
+            this copy was 11 % of the game thread in the console's demo fight, its cost the write misses */
+         extern void Port_CopyFresh(void *dst, const void *src, uint32_t n) __attribute__((weak));
+         if (Port_CopyFresh != NULL) {
+@@ -3108,7 +3111,9 @@
+             memcpy(&gsVuVerts[gsVuVertCount * 12], vertices, count * 48);
+         }
+     }
+-    gsVuVertCount += count;
++    if (!d.pool) {
++        gsVuVertCount += count;
++    }
+     gsTargets[d.target].draws++;
+     gsTargets[d.target].gen = gGsPageGen[gsTargets[d.target].fbp & 511];
+     u.target[0] = lowres_now(d.target) ? (float)SCALE : 1.0f; /* (a work buffer at the PS2's resolution: target_lowres) */
+@@ -3143,7 +3148,7 @@
+     float us, vs;
+     uint32_t i, k;
+ 
+-    if (count < 3 || gsVuVertCount + count > MAX_VU_VERTS || gsVuIdxCount + (count - 2) * 3 > MAX_VU_IDX || gsDrawCount == MAX_DRAWS ||
++    if (count < 3 || (gVuPoolBase < 0 && gsVuVertCount + count > MAX_VU_VERTS) || gsVuIdxCount + (count - 2) * 3 > MAX_VU_IDX || gsDrawCount == MAX_DRAWS ||
+         gsVuUniCount == MAX_VU_UNIFORMS) {
+         return;
+     }
+@@ -3178,7 +3183,7 @@
+     d.vu = 1;
+     d.first = gsVuIdxCount;
+     {   /* (locals: see GsGpu_DrawVu6) */
+-        uint32_t *ix = gsVuIdx, n = gsVuIdxCount, v0 = gsVuVertCount;
++        uint32_t *ix = gsVuIdx, n = gsVuIdxCount, v0 = gVuPoolBase >= 0 ? (uint32_t)gVuPoolBase : gsVuVertCount;
+         extern void Port_ClaimFresh(void *dst, uint32_t n) __attribute__((weak)); /* (wiiu/upload_rt.c) */
+         if (Port_ClaimFresh != NULL) {
+             Port_ClaimFresh(&ix[n], (count - 2) * 3 * 4); /* (the lines the triangles fill whole: not read first) */
+@@ -3199,7 +3204,8 @@
+         gsVuIdxCount = n;
+     }
+     d.count = gsVuIdxCount - d.first;
+-    {   /* WiiU-PORT-LAB: on the Wii U into the frame's array without reading its lines first (wiiu/upload_rt.c):
++    d.pool = gVuPoolBase >= 0;
++    if (!d.pool) {   /* WiiU-PORT-LAB: on the Wii U into the frame's array without reading its lines first (wiiu/upload_rt.c):
+            this copy was 11 % of the game thread in the console's demo fight, its cost the write misses */
+         extern void Port_CopyFresh(void *dst, const void *src, uint32_t n) __attribute__((weak));
+         if (Port_CopyFresh != NULL) {
+@@ -3208,7 +3214,9 @@
+             memcpy(&gsVuVerts[gsVuVertCount * 12], vertices, count * 48);
+         }
+     }
+-    gsVuVertCount += count;
++    if (!d.pool) {
++        gsVuVertCount += count;
++    }
+     gsTargets[d.target].draws++;
+     gsTargets[d.target].gen = gGsPageGen[gsTargets[d.target].fbp & 511];
+     u.target[0] = lowres_now(d.target) ? (float)SCALE : 1.0f; /* (a work buffer at the PS2's resolution: target_lowres) */
+--- a/port/src/gs/gs_draw.h
++++ b/port/src/gs/gs_draw.h
+@@ -88,6 +88,7 @@
+     uint32_t object; /* display-list actor/model identity; presentation only */
+     uint32_t hud; /* 0 outside the HUD, otherwise 1 + its 2D anchor */
+     int vu;      /* 1, 2, 3: vertex programs' vertices (gsVuVerts, uniform block at `uniform`); 0: gsVerts */
++    int pool;    /* WiiU-PORT-LAB: the vertex program's vertices are in the chain cache's ring (gs_vu1.c), not gsVuVerts */
+     int uniform;
+     int native; /* 0: primitives; otherwise a native full-screen effect (PORT_FX_*) at this point of the frame;
+                    3: a table pass (dclut.frag) with `tex` = its table and `src` = which byte indexes it */

@@ -1,0 +1,178 @@
+WiiU-PORT-LAB: gs_draw: a texture decoded again because its pages changed, with the pixels of one already made, shares that one (BT4_TEX_REUSE, on; BT4_TEX_REUSE_CHECK)
+
+--- a/port/src/gs/gs_draw.c
++++ b/port/src/gs/gs_draw.c
+@@ -324,7 +324,21 @@
+     int pack;                /* a texture pack's replacement still being read (gs_texpack.c), or -1 */
+     uint32_t packAlpha;      /* and the amax it will have */
+     float avg[3];            /* its average colour, weighted by alpha, 0..1 (an energy light's colour is in its texture) */
++    uint64_t pixKey;         /* WiiU-PORT-LAB: its decoded pixels' hash (BT4_TEX_REUSE), 0 none */
++    uint32_t ckSum;          /* (BT4_TEX_REUSE_CHECK: a second, independent sum of those pixels) */
++    int shared;              /* (BT4_TEX_REUSE: its GPU texture is another entry's too) */
+ } Tex;
++static uint64_t sPixKey; /* (the texture being made: its pixKey) */
++static uint32_t sPixCk;
++/* (BT4_TEX_REUSE_CHECK: a sum of the pixels unlike Port_Hash64, to catch a hash collision) */
++static uint32_t tex_ck(const uint32_t *px, uint32_t n) {
++    uint32_t a = 1, b = 0, i;
++    for (i = 0; i < n; i++) {
++        a = (a + (px[i] ^ i)) % 65521u;
++        b = (b + a) % 65521u;
++    }
++    return b << 16 | a;
++}
+ static Tex sTex[MAX_TEX];
+ static uint16_t sTexBucket[TEX_BUCKETS]; /* index + 1 of a cache entry, 0 = empty (open addressing) */
+ static Tex *sLast; /* the entry the previous lookup returned */
+@@ -873,6 +887,41 @@
+ 
+ /* Rebuild address indexes after compaction. No cross-address replacement sharing.
+    Aliases contain array indices and must be invalidated when entries move. */
++/* WiiU-PORT-LAB: BT4_TEX_REUSE's entries share GPU textures (shared = 1): one retired from the cache is destroyed
++   only once no entry left holds it (tex_retire, then tex_retire_flush after the entries are compacted). */
++static GsTex sRetire[MAX_TEX];
++static unsigned sRetireN;
++static void tex_retire(const Tex *t) {
++    if (t->shared && sRetireN < MAX_TEX) {
++        sRetire[sRetireN++] = t->tex;
++    } else {
++        sBackend->texDestroy(t->tex);
++    }
++}
++static void tex_retire_flush(void) {
++    static GsTex set[16384]; /* (open addressing: the shared handles still held, then those destroyed) */
++    unsigned k, i, h;
++    if (sRetireN == 0) {
++        return;
++    }
++    memset(set, 0, sizeof set);
++    for (i = 0; i < (unsigned)gsTexCount; i++) {
++        if (sTex[i].shared) {
++            for (h = (unsigned)(sTex[i].tex * 2654435761u) >> 18; set[h] != 0 && set[h] != sTex[i].tex; h = (h + 1) & 16383u) {
++            }
++            set[h] = sTex[i].tex;
++        }
++    }
++    for (k = 0; k < sRetireN; k++) {
++        for (h = (unsigned)(sRetire[k] * 2654435761u) >> 18; set[h] != 0 && set[h] != sRetire[k]; h = (h + 1) & 16383u) {
++        }
++        if (set[h] == 0) { /* (not held, not destroyed yet) */
++            sBackend->texDestroy(sRetire[k]);
++            set[h] = sRetire[k];
++        }
++    }
++    sRetireN = 0;
++}
+ static void texture_cache_reindex(void) {
+     unsigned i;
+     sLast=NULL;sTextureBytes=0;
+@@ -904,10 +953,10 @@
+     for(i=0;i<(unsigned)gsTexCount;++i) {
+         Tex *t=&sTex[i];
+         if(sTextureBytes>target && gGsFrame-t->last>4) {
+-            sTextureBytes-=t->bytes;sBackend->texDestroy(t->tex);++retired;
++            sTextureBytes-=t->bytes;tex_retire(t);++retired;
+         } else sTex[n++]=*t;
+     }
+-    if(retired) {gsTexCount=n;texture_cache_reindex();}
++    if(retired) {gsTexCount=n;tex_retire_flush();texture_cache_reindex();}
+     if(getenv("BT3_MEMORY_LOG"))fprintf(stderr,"texture working set: frame=%u MiB=%llu entries=%d retired=%u\n",
+         gGsFrame,(unsigned long long)(sTextureBytes>>20),gsTexCount,retired);
+ }
+@@ -1397,10 +1446,11 @@
+                 if (sTex[i].last >= keep) {
+                     sTex[n++] = sTex[i];
+                 } else {
+-                    sBackend->texDestroy(sTex[i].tex);
++                    tex_retire(&sTex[i]);
+                 }
+             }
+             gsTexCount = n;
++            tex_retire_flush();
+         }
+         texture_cache_reindex();
+         if (gsTexCount == MAX_TEX) {
+@@ -1557,6 +1607,73 @@
+         }
+     }
+     gDrawNewTex++;
++    {   /* WiiU-PORT-LAB: BT4_TEX_REUSE (on unless =0): a texture decoded because the pages it lies in changed, but
++           whose pixels are those of one already made, is that one. The key above hashes whole GS pages (and the
++           table): when the game writes another texture into a page it shares, every texture there misses. In the
++           heavy demo 89 % of the textures made were, pixel for pixel, one made before. Looked up by a hash of the
++           decoded pixels and the size; game art only (no pack, menu or text art, nothing still being replaced).
++           BT4_TEX_REUSE_CHECK=1 compares the pixels of each reuse with the earlier texture's (err.txt). */
++        extern uint64_t Port_Hash64(const void *src, uint32_t n) __attribute__((weak));
++        static int on = -1, check;
++        static uint32_t idx[4096];
++        static unsigned reused, checked, bad;
++        if (on < 0) {
++            on = getenv("BT4_TEX_REUSE") == NULL || atoi(getenv("BT4_TEX_REUSE")) != 0;
++            check = getenv("BT4_TEX_REUSE_CHECK") != NULL && atoi(getenv("BT4_TEX_REUSE_CHECK")) != 0;
++        }
++        sPixKey = 0;
++        sPixCk = 0;
++        if (on && px != NULL && !replaced && !menuText && !sharedText && !hdPending && packWait < 0) {
++            uint64_t key = (Port_Hash64 != NULL ? Port_Hash64(px, rw * rh * 4) : 0) ^ ((uint64_t)rw << 48 | (uint64_t)rh << 32);
++            uint32_t k, slot = (uint32_t)(key >> 20) & 4095u;
++            key |= 1;
++            for (k = 0; k < 8; k++) {
++                uint32_t i = idx[(slot + k) & 4095u];
++                Tex *o = &sTex[i];
++                if (i < (uint32_t)gsTexCount && o->pixKey == key && o->tex != 0 && o->rw == rw && o->rh == rh && o->replaced == 0 &&
++                    o->pack < 0 && o->battleText == battleText) {
++                    if (check) {
++                        checked++; /* (with the sum taken of the pixels that made the earlier texture) */
++                        bad += o->ckSum != tex_ck(px, rw * rh);
++                        if ((checked & 1023) == 0 || bad == 1) {
++                            fprintf(stderr, "texture reuse: %u checked, %u differed\n", checked, bad);
++                        }
++                    }
++                    if (gsTexCount == MAX_TEX) {
++                        break; /* (the cache full: made anew below, which makes room first) */
++                    }
++                    reused++;
++                    free(px);
++                    {   /* (an entry of its own for this key, the same GPU texture: both keys are asked for, the same
++                           art lying in two places) */
++                        Tex *t = &sTex[gsTexCount];
++                        uint32_t h = tex_bucket(t0, texa, gen);
++                        *t = *o;
++                        t->tex0 = t0;
++                        t->texa = texa;
++                        t->gen = gen;
++                        t->bytes = 0; /* (counted once, by the entry that made it) */
++                        t->shared = o->shared = 1;
++                        t->last = o->last = gGsFrame;
++                        memcpy(t->avg, sTexAvg, sizeof(t->avg));
++                        gsTexCount++;
++                        while (sTexBucket[h] != 0) {
++                            h = (h + 1) & (TEX_BUCKETS - 1);
++                        }
++                        sTexBucket[h] = (uint16_t)gsTexCount;
++                        o = t;
++                    }
++                    sLast = o;
++                    sTexAvg[0] = sTexAvg[1] = sTexAvg[2] = 1.0f;
++                    gGpuTexNs += gpu_now() - tex_t0;
++                    return o->tex;
++                }
++            }
++            idx[slot] = (uint32_t)gsTexCount; /* (the one about to be made) */
++            sPixKey = key;
++            sPixCk = check ? tex_ck(px, rw * rh) : 0; /* (now: the upload frees px) */
++        }
++    }
+     t = &sTex[gsTexCount];
+     t->tex = replaced ? pack_texture(&pack) : sBackend->texCreate(rw, rh, GS_TEXFMT_RGBA8, 1);
+     if (t->tex == 0) {
+@@ -1598,6 +1715,9 @@
+     gGpuNewTexPixels += rw * rh;
+     sLast = t;
+     t->tex0 = t0;
++    t->pixKey = sPixKey;
++    t->shared = 0;
++    t->ckSum = sPixCk;
+     t->hdKey = hdPending ? hdKey : 0;
+     t->hdPending = hdPending;
+     t->texa = texa;

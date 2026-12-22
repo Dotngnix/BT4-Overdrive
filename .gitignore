@@ -1,0 +1,8 @@
+installer/build/
+*.iso
+*.wuhb
+*.rpx
+*.elf
+*.pak
+*.zip
+gamedata/

@@ -1,0 +1,75 @@
+WiiU-PORT-LAB: VU unpacks through Port_CopyIn (locked cache), uniforms stored with Port_CopyFresh
+
+--- a/port/src/gs/gs_vu1.c
++++ b/port/src/gs/gs_vu1.c
+@@ -116,7 +116,14 @@
+                 if (run > n - k) {
+                     run = n - k;
+                 }
+-                memcpy(&vu.mem[at * 16], src + k * 16, run * 16);
++                {   /* WiiU-PORT-LAB: through the locked cache on the Wii U (the source is the game's, rarely cached) */
++                    extern void Port_CopyIn(void *dst, const void *src, uint32_t n) __attribute__((weak));
++                    if (Port_CopyIn != NULL) {
++                        Port_CopyIn(&vu.mem[at * 16], src + k * 16, run * 16);
++                    } else {
++                        memcpy(&vu.mem[at * 16], src + k * 16, run * 16);
++                    }
++                }
+                 k += run - 1;
+             }
+             return;
+--- a/port/src/gs/gs_draw.c
++++ b/port/src/gs/gs_draw.c
+@@ -162,6 +162,16 @@
+ uint32_t *gsVuIdx;
+ uint32_t gsVuIdxCount;
+ Vu0Uniform *gsVuUni;
++/* WiiU-PORT-LAB: a draw's uniforms stored at the end of the frame's array; on the Wii U without reading the array's
++   lines first (wiiu/upload_rt.c: that read was 4 % of the console's game thread in a fight) */
++static void uni_push(const Vu0Uniform *u) {
++    extern void Port_CopyFresh(void *dst, const void *src, uint32_t n) __attribute__((weak));
++    if (Port_CopyFresh != NULL) {
++        Port_CopyFresh(&gsVuUni[gsVuUniCount++], u, sizeof(*u));
++    } else {
++        gsVuUni[gsVuUniCount++] = *u;
++    }
++}
+ uint32_t gsVuUniCount;
+ GsTarget gsTargets[MAX_TARGETS];
+ int gsTargetCount;
+@@ -2812,7 +2822,7 @@
+         return;
+     }
+     d.uniform = (int)gsVuUniCount;
+-    gsVuUni[gsVuUniCount++] = u;
++    uni_push(&u);
+     d.object=sPresentationObject;
+     gsDraws[gsDrawCount++] = d;
+ }
+@@ -2869,7 +2879,7 @@
+         return;
+     }
+     d.uniform = (int)gsVuUniCount;
+-    gsVuUni[gsVuUniCount++] = u;
++    uni_push(&u);
+     d.object=sPresentationObject;
+     gsDraws[gsDrawCount++] = d;
+ }
+@@ -2949,7 +2959,7 @@
+         return;
+     }
+     d.uniform = (int)gsVuUniCount;
+-    gsVuUni[gsVuUniCount++] = u;
++    uni_push(&u);
+     d.object=sPresentationObject;
+     gsDraws[gsDrawCount++] = d;
+     /* A script mod's rim light (bt3.look): after a fighter's shading layer, in the picture itself, the same triangles
+@@ -2977,7 +2987,7 @@
+         u.light2[2] = (float)(lk->rim_color >> 8 & 0xFF);
+         u.light2[3] = lk->rim / 100.0f * 1.4f;
+         r.uniform = (int)gsVuUniCount;
+-        gsVuUni[gsVuUniCount++] = u;
++        uni_push(&u);
+         gsDraws[gsDrawCount++] = r;
+     }
+ }

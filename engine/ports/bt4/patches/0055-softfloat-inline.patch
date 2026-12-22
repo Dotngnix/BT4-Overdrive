@@ -1,0 +1,62 @@
+WiiU-PORT-LAB: softfloat_ps2_inl.h and vu0_b.c: the PS2 add/multiply helpers forced inline (fight ~12.0 -> ~12.6 pictures/s on the Wii U)
+
+--- a/port/src/softfloat_ps2_inl.h
++++ b/port/src/softfloat_ps2_inl.h
+@@ -113,10 +113,12 @@
+     }
+     return mul_slow(a, b);
+ }
+-static inline uint32_t add_core(uint32_t a, uint32_t b, int nearest) {
++/* (WiiU-PORT-LAB: forced inline, as the wrappers below: left to the compiler they stayed calls, a vector add going
++   Vec4_Sub -> Sf_AddBits -> add_core, and the calls and their mode checks cost about as much as the adds) */
++static inline __attribute__((always_inline, unused)) uint32_t add_core(uint32_t a, uint32_t b, int nearest) {
+     return nearest ? add_core_long(a, b, nearest) : add_fast(a, b);
+ }
+-static inline uint32_t mul_core(uint32_t a, uint32_t b, int nearest) {
++static inline __attribute__((always_inline, unused)) uint32_t mul_core(uint32_t a, uint32_t b, int nearest) {
+     return nearest ? mul_core_long(a, b, nearest) : mul_fast(a, b);
+ }
+ #else
+@@ -212,7 +214,7 @@
+ 
+ /* Experiment switches (environment, read once): BT3_VU_NEAREST=1 rounds the vector unit's add / multiply /
+    divide to nearest; BT3_FPU_NEAREST=1 does the same for the FPU's add / multiply. Default: toward zero. */
+-static inline int mode(int which) {
++static inline __attribute__((always_inline)) int mode(int which) {
+     static const char *const name[4] = {"BT3_VU_NEAREST", "BT3_FPU_NEAREST", "BT3_VU_ADDHACK", "BT3_FPU_NOADDHACK"};
+     static int m[4] = {-1, -1, -1, -1};
+ 
+@@ -228,7 +230,7 @@
+  * low bits before an ordinary truncating add: exponent difference d of 1..24 clears d - 1 bits, 25 or more
+  * leaves only the sign. (The vector unit's adds do not get this treatment there.)
+  */
+-static inline uint32_t fpu_add(uint32_t a, uint32_t b) {
++static inline __attribute__((always_inline, unused)) uint32_t fpu_add(uint32_t a, uint32_t b) {
+     int32_t d = (int32_t)EXP(a) - (int32_t)EXP(b);
+ 
+     if (mode(3)) {
+@@ -247,7 +249,7 @@
+ }
+ 
+ /* the vector unit's add and multiply */
+-static inline uint32_t Sf_AddBits(uint32_t a, uint32_t b) { return mode(2) ? fpu_add(a, b) : add_core(a, b, mode(0)); }
+-static inline uint32_t Sf_MulBits(uint32_t a, uint32_t b) { return mul_core(a, b, mode(0)); }
++static inline __attribute__((always_inline, unused)) uint32_t Sf_AddBits(uint32_t a, uint32_t b) { return mode(2) ? fpu_add(a, b) : add_core(a, b, mode(0)); }
++static inline __attribute__((always_inline, unused)) uint32_t Sf_MulBits(uint32_t a, uint32_t b) { return mul_core(a, b, mode(0)); }
+ 
+ #endif
+--- a/src/port/vu0_b.c
++++ b/src/port/vu0_b.c
+@@ -105,9 +105,9 @@
+ /* Shared build: the first half's primitives decide the number model. */
+ #ifdef REF_VU0_EXTERN_ARITH /* the port: the arithmetic of port/src/softfloat_ps2.c, in place */
+ #include "softfloat_ps2_inl.h"
+-static float f_add(float a, float b) { return f_from(Sf_AddBits(f_bits(a), f_bits(b))); }
+-static float f_sub(float a, float b) { return f_from(Sf_AddBits(f_bits(a), f_bits(b) ^ 0x80000000u)); }
+-static float f_mul(float a, float b) { return f_from(Sf_MulBits(f_bits(a), f_bits(b))); }
++static inline __attribute__((always_inline)) float f_add(float a, float b) { return f_from(Sf_AddBits(f_bits(a), f_bits(b))); }
++static inline __attribute__((always_inline)) float f_sub(float a, float b) { return f_from(Sf_AddBits(f_bits(a), f_bits(b) ^ 0x80000000u)); }
++static inline __attribute__((always_inline)) float f_mul(float a, float b) { return f_from(Sf_MulBits(f_bits(a), f_bits(b))); }
+ #else
+ static float f_add(float a, float b) { return RefVu0_Add(a, b); }
+ static float f_sub(float a, float b) { return RefVu0_Sub(a, b); }

@@ -1,0 +1,41 @@
+WiiU-PORT-LAB: Modern HUD: the gauges' slide (story mode's events in a fight) read into FpState.slide
+
+--- a/port/src/fight_panels.c
++++ b/port/src/fight_panels.c
+@@ -39,6 +39,14 @@
+     uint32_t flags; /* 0x30: HUD_SHOW_* */
+ } FpHud;
+ extern FpHud GAME_PTR gHud; /* include/battle/hud_a.h; read only while this battle's roster and sequence are there */
++/* src/battle/hud_b.c (and hud_c.c): the gauges' work, its slideAll ramp at 0x230 (Ramp, include/sys/ramp.h: the
++   value at +0x10). Hud_SlideOut (BtlEvent_BeginInterrupt: story mode's events in a fight) takes it to 1, the gauges
++   off the screen; Hud_SlideIn back to 0. */
++typedef struct {
++    char unk0[0x240];
++    float slide;
++} FpGauge;
++extern FpGauge GAME_PTR gHudGauge;
+ #define HUD_SHOW_GAUGES 0x01
+ 
+ extern void GAME_PTR BtlChar_FindBySide(int side);
+@@ -381,6 +389,10 @@
+         st.battle = st.side[0].found && st.side[1].found;
+         h = gHud;
+         st.gauges = st.battle && h != NULL && (h->flags & HUD_SHOW_GAUGES) != 0;
++        if (st.gauges && gHudGauge != NULL) {
++            float v = gHudGauge->slide;
++            st.slide = v > 0.0f ? (v < 1.0f ? v : 1.0f) : 0.0f; /* (NaN: 0) */
++        }
+     }
+     if (!st.battle) {
+         memset(sPathKey, 0, sizeof(sPathKey)); /* (a mod switched between fights is looked up again) */
+--- a/port/src/gs/fight_panels.h
++++ b/port/src/gs/fight_panels.h
+@@ -56,6 +56,8 @@
+     int timerClock; /* 1 = seconds, 0 = a count */
+     int timerSet;   /* the HUD was given a timer this fight */
+     FpSide side[2];
++    float slide; /* the game's gauges slid away (Hud_SlideOut: a story event, a cutscene in the fight): 0 in place,
++                    1 off the screen (gHudGauge's slideAll) */
+ } FpState;
+ 
+ void PortPanels_SetBattleActive(int active); /* the game's thread, after setup and before teardown */

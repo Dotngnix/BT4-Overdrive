@@ -1,0 +1,81 @@
+WiiU-PORT-LAB: BT4_FRAME_STATS: where each frame's time goes, both threads, in microseconds
+
+--- a/port/src/gs/gs_core.c
++++ b/port/src/gs/gs_core.c
+@@ -1974,6 +1974,17 @@
+ static void walk_chain(uint32_t tadr, int tte, void (*block)(const uint32_t *tag, const uint32_t *data, uint32_t qwc, int tte));
+ static void freeze_block(const uint32_t *tag, const uint32_t *data, uint32_t qwc, int tte);
+ static size_t sFrozenUsed; /* (the copy of a frame's list for the render thread: freeze_block) */
++/* WiiU-PORT-LAB: BT4_FRAME_STATS=1: where each frame's time goes, both threads, in whole microseconds (doubles do not
++   print on the Wii U build) */
++static uint64_t sStatFreezeNs;
++static volatile uint64_t sStatRenderBusyNs;
++static int stat_on(void) {
++    static int on = -1;
++    if (on < 0) {
++        on = getenv("BT4_FRAME_STATS") != NULL && atoi(getenv("BT4_FRAME_STATS")) != 0;
++    }
++    return on;
++}
+ extern int Port_DmaCopy(void *dst, const void *src, uint32_t span) __attribute__((weak));
+ extern void Port_DmaWait(void) __attribute__((weak));
+ extern void Port_DmaPrepare(void *p, uint32_t bytes) __attribute__((weak));
+@@ -2108,7 +2119,13 @@
+                 extern void GsGpu_InterpHurry(int on);
+                 GsGpu_InterpHurry(0);
+             }
+-            run_frozen();
++            {
++                uint64_t r0 = stat_on() ? now_ns() : 0;
++                run_frozen();
++                if (r0 != 0) {
++                    sStatRenderBusyNs += now_ns() - r0; /* (a diagnostic: no 64-bit atomics in the Wii U build) */
++                }
++            }
+             pthread_mutex_lock(&sLock);
+             sListDone = 1;
+             pthread_cond_broadcast(&sDone);
+@@ -2419,6 +2436,27 @@
+         uint64_t waited = (uint64_t)gPortSleptNs;
+         uint64_t work = t - start > waited ? t - start - waited : 0; /* without the waiting for the vertical blank */
+         gPortSleptNs = 0;
++        if (stat_on()) {
++            static uint64_t sPer, sWait, sList, sFreeze, sBusy;
++            static unsigned sN;
++            uint64_t list = t - tChain;
++            sPer += t - start;
++            sWait += waited;
++            sList += list;
++            sFreeze += sStatFreezeNs;
++            sStatFreezeNs = 0;
++            sBusy += sStatRenderBusyNs;
++            sStatRenderBusyNs = 0;
++            if (++sN == 60) {
++                uint64_t game = sPer - (sWait + sList < sPer ? sWait + sList : sPer);
++                fprintf(stderr, "frame stats (us a frame): period %u = game code %u (of it copying the list %u) + vblank wait %u + "
++                        "waiting for the render thread %u; render thread busy %u\n",
++                        (unsigned)(sPer / sN / 1000), (unsigned)(game / sN / 1000), (unsigned)(sFreeze / sN / 1000),
++                        (unsigned)(sWait / sN / 1000), (unsigned)(sList / sN / 1000), (unsigned)(sBusy / sN / 1000));
++                sPer = sWait = sList = sFreeze = sBusy = 0;
++                sN = 0;
++            }
++        }
+         {   /* a frame over budget: where the time went and what was created in it (in an online match a frame of
+                100 ms or more always, without BT3_GS_VERBOSE: the other player's copy waits for this one meanwhile;
+                the time this copy itself waited for the other player is said apart, gs/net.c) */
+@@ -2482,11 +2520,15 @@
+         if (getenv("BT3_GS_RACE") != NULL) {
+             race_walk(tadr, 0);
+         }
++        uint64_t f0 = stat_on() ? now_ns() : 0;
+         sFrozenUsed = 0;
+         walk_chain(tadr, tte, freeze_block);
+         if (Port_DmaWait != NULL) {
+             Port_DmaWait(); /* (the copies done before the render thread reads them) */
+         }
++        if (f0 != 0) {
++            sStatFreezeNs += now_ns() - f0;
++        }
+         if (getenv("BT4_FREEZE_STATS")) {
+             static size_t most, sum;
+             static unsigned n;

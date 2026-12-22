@@ -1,0 +1,55 @@
+WiiU-PORT-LAB: movies on a machine that falls behind (the Wii U).
+- gs_draw.c: a skipped tick drops the display-buffer upload mark too (the movie stayed black)
+- gs_core.c: Gs_VramReadRow32, a PSMCT32 row read two pixels at a time (18 ms per movie frame before)
+
+--- a/port/src/gs/gs_core.c
++++ b/port/src/gs/gs_core.c
+@@ -230,6 +230,31 @@
+     return vram_rw(bp, bw, psm, x, y, 0, 0);
+ }
+ 
++/* WiiU-PORT-LAB: n pixels of row y from x of a 32-bit (PSMCT32) buffer, alpha forced to 0xFF (bytes R G B A in
++   memory): what the GPU back ends read back for a picture the game uploaded into a display buffer (a movie frame).
++   The same addresses as vram_rw; two pixels at a time, as the PSMCT32 upload in transfer_data (pixels x and x + 1, x
++   even, are adjacent words). Per pixel through Gs_VramRead this was 18 ms of each movie frame on the Wii U. */
++void Gs_VramReadRow32(uint32_t bp, uint32_t bw, uint32_t x, uint32_t y, uint32_t n, uint32_t *out) {
++    const uint16_t *in = sIn32[y & 31];
++    uint32_t base, j = 0;
++
++    if (bw == 0) {
++        bw = 1;
++    }
++    base = (bp + (y >> 5) * 32 * bw) << 6;
++    for (; j < n && (x & 1); j++, x++) {
++        out[j] = sVram[(base + ((x >> 6) << 11) + in[x & 63]) & 0xFFFFF] | 0xFF000000u;
++    }
++    for (; j + 1 < n; j += 2, x += 2) {
++        const uint32_t *w = &sVram[(base + ((x >> 6) << 11) + in[x & 63]) & 0xFFFFF];
++        out[j] = w[0] | 0xFF000000u;
++        out[j + 1] = w[1] | 0xFF000000u;
++    }
++    for (; j < n; j++, x++) {
++        out[j] = sVram[(base + ((x >> 6) << 11) + in[x & 63]) & 0xFFFFF] | 0xFF000000u;
++    }
++}
++
+ /* A hash of one 8 KB page of GS memory, recomputed only after an upload touched the page. The GPU back end keys
+    its texture cache on these, so a texture the game uploads again unchanged (it streams the stage's textures to
+    one address many times per frame) is recognised instead of decoded again. */
+--- a/port/src/gs/gs_draw.c
++++ b/port/src/gs/gs_draw.c
+@@ -6046,6 +6046,14 @@
+         }
+         interp_forget();
+         gsVertCount = gsVuVertCount = gsVuIdxCount = gsVuUniCount = gsDrawCount = 0;
++        /* WiiU-PORT-LAB: a picture uploaded into a display buffer during this tick (a movie frame) was not
++           recorded as a draw (GsGpu_FbUpload draws nothing in a skipped tick), so its mark is dropped too: left
++           set, the next shown tick's upload would not record its draw either, and the movie stayed black on a
++           machine that falls behind (the Wii U). */
++        {
++            extern unsigned gGsFbUploads;
++            gGsFbUploads = 0;
++        }
+         skip_decide();
+         return;
+     }

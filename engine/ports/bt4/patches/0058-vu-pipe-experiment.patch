@@ -1,0 +1,688 @@
+WiiU-PORT-LAB: gs_core/gs_vu1/gs_draw: the list's walk on core 0 feeding the render thread through a ring (BT4_VU_PIPE=1, off: exact on the console, 626 lists compared, but slower)
+
+--- a/port/src/gs/gs_core.c
++++ b/port/src/gs/gs_core.c
+@@ -28,6 +28,11 @@
+ #include "gs_internal.h"
+ #include "../../include/port_render_markers.h"
+ #include "../port_addr.h"
++/* (BT4_VU_PIPE, defined further down) */
++static int sVrRec;
++static void vr_gif_list(const uint32_t *p, uint32_t qwc);
++static int vh_on(void);
++static void vh_add(const void *p, uint32_t n);
+ 
+ #define SURF_W 1024
+ #define SURF_H 1024
+@@ -1981,9 +1986,16 @@
+             if (qwc == 0) {
+                 break; /* misaligned run: drop it */
+             }
+-            sStat[2] += qwc;
+-            sRsGif += rstat_on();
+-            Gs_Gif((const uint8_t *)&w[i], qwc);
++            if (sVrRec) { /* (BT4_VU_PIPE: the render thread passes it on) */
++                vr_gif_list(&w[i], qwc);
++            } else {
++                sStat[2] += qwc;
++                sRsGif += rstat_on();
++                if (vh_on()) {
++                    vh_add(&w[i], qwc * 16);
++                }
++                Gs_Gif((const uint8_t *)&w[i], qwc);
++            }
+             i += qwc * 4;
+             direct -= qwc;
+             continue;
+@@ -2185,6 +2197,7 @@
+ static int sJobFbp;
+ static int sPendRegN, sPendRegFrom = -1; /* (sPendRegFrom: how many of them come before the pending list; -1 all) */
+ static int sRunBuf = -1;           /* the copy the render thread is reading, -1 none */
++static int sVpThisList;            /* (BT4_VU_PIPE: the list running was walked on core 0) */
+ static const uint32_t *sRunFz;     /* (and its start and length, for run_frozen) */
+ static size_t sRunUsed;
+ static uint32_t *sFzAl[3], *sFzRaw[3];
+@@ -2474,6 +2487,389 @@
+     return 0;
+ }
+ 
++/* WiiU-PORT-LAB: BT4_VU_PIPE=1 (off by default while it is being checked on the console): the list's walk (VIF and
++   the vertex unit: unpacks, programs, their shader versions) runs on core 0, a list ahead of the render thread, the
++   way VU1 runs ahead of the GS on the PS2. Everything it sends the GS (DIRECT GIF data, by its place in the list
++   copy, which is not written until the list's end; packets and register writes the vertex unit makes, and the
++   shader versions' draws with their vertices and constants, copied) goes into a ring in order, and the render
++   thread replays it: the same calls with the same data, in the same order, as walking the list itself. The frame
++   skip of a list is decided as its walk starts (gs_draw.c GsDraw_SkipFor) and travels with it. */
++int gVuNoPicture;
++enum { VR_GIFREF = 1, VR_GIF, VR_REG, VR_VU0, VR_VU4, VR_VU6, VR_START, VR_END, VR_WRAP };
++typedef struct {
++    uint32_t type, size; /* (size: the whole record, a multiple of 16) */
++    int32_t a, b;
++} VrHead;
++#define VR_CAP (16u << 20)
++static uint8_t *sVr;
++static volatile uint32_t sVrWr, sVrRd; /* (bytes written and read since the start: positions mod VR_CAP) */
++static volatile int sVrWaitA, sVrWaitB;
++static pthread_mutex_t sVrLock = PTHREAD_MUTEX_INITIALIZER;
++static pthread_cond_t sVrCond = PTHREAD_COND_INITIALIZER;
++static int sVrRec;           /* (the walk on core 0 is recording) */
++static int sVpOn = -1;
++typedef struct {
++    const uint32_t *fz;
++    size_t used;
++    int resim, behind;
++} VpJob;
++static VpJob sVpQ[8];
++static volatile unsigned sVpPosted, sVpTaken, sVpRun; /* (lists handed to the walk, taken by it, run by the render thread) */
++static void chain_block(const uint32_t *tag, const uint32_t *data, uint32_t qwc, int tte);
++static void vr_kick(void) {
++    pthread_mutex_lock(&sVrLock);
++    pthread_cond_broadcast(&sVrCond);
++    pthread_mutex_unlock(&sVrLock);
++}
++static void vr_wait(volatile int *flag, int (*ready)(void)) {
++    *flag = 1;
++    __sync_synchronize();
++    if (!ready()) {
++        struct timespec until;
++        pthread_mutex_lock(&sVrLock);
++        clock_gettime(CLOCK_REALTIME, &until);
++        until.tv_nsec += 1000000;
++        if (until.tv_nsec >= 1000000000) {
++            until.tv_nsec -= 1000000000;
++            until.tv_sec++;
++        }
++        if (!ready()) {
++            pthread_cond_timedwait(&sVrCond, &sVrLock, &until);
++        }
++        pthread_mutex_unlock(&sVrLock);
++    }
++    *flag = 0;
++}
++static uint32_t sVrNeed;
++static int vr_space(void) { return VR_CAP - (sVrWr - sVrRd) >= sVrNeed; }
++static int vr_data(void) { return sVrWr != sVrRd; }
++static int vr_job(void) { return sVpPosted != sVpTaken; }
++/* (the walk) room for a record of n bytes (header included, a multiple of 16) */
++static uint8_t *vr_reserve(uint32_t n) {
++    for (;;) {
++        uint32_t wr = sVrWr, at = wr & (VR_CAP - 1);
++        if (at + n > VR_CAP) { /* (no room before the end: the rest of the ring skipped) */
++            sVrNeed = VR_CAP - at;
++            if (!vr_space()) {
++                vr_wait(&sVrWaitA, vr_space);
++                continue;
++            }
++            ((VrHead *)(sVr + at))->type = VR_WRAP;
++            ((VrHead *)(sVr + at))->size = VR_CAP - at;
++            __sync_synchronize();
++            sVrWr = wr + (VR_CAP - at);
++            if (sVrWaitB) {
++                vr_kick();
++            }
++            continue;
++        }
++        sVrNeed = n;
++        if (!vr_space()) {
++            vr_wait(&sVrWaitA, vr_space);
++            continue;
++        }
++        return sVr + at;
++    }
++}
++static void vr_commit(uint8_t *at, uint32_t type, uint32_t n, int32_t a, int32_t b) {
++    VrHead *h = (VrHead *)at;
++    h->type = type;
++    h->size = n;
++    h->a = a;
++    h->b = b;
++    __sync_synchronize();
++    sVrWr += n;
++    if (sVrWaitB) {
++        vr_kick();
++    }
++}
++/* (the render thread) the next record, waiting for it */
++static const VrHead *vr_next(void) {
++    for (;;) {
++        uint32_t rd = sVrRd;
++        if (sVrWr != rd) {
++            const VrHead *h;
++            __sync_synchronize();
++            h = (const VrHead *)(sVr + (rd & (VR_CAP - 1)));
++            if (h->type == VR_WRAP) {
++                sVrRd = rd + h->size;
++                if (sVrWaitA) {
++                    vr_kick();
++                }
++                continue;
++            }
++            return h;
++        }
++        vr_wait(&sVrWaitB, vr_data);
++    }
++}
++static void vr_done(const VrHead *h) {
++    uint32_t n = h->size;
++    __sync_synchronize();
++    sVrRd += n;
++    if (sVrWaitA) {
++        vr_kick();
++    }
++}
++/* BT4_VU_PIPE_HASH=1: a hash of everything the GS is given in each list drawn (err.txt), with the pipe or without:
++   the same list must give the same hash */
++static int sVhOn = -1;
++static uint32_t sVh;
++static void vh_add(const void *p, uint32_t n) {
++    const uint8_t *b = (const uint8_t *)p;
++    uint32_t h = sVh, i;
++    for (i = 0; i < n; i++) {
++        h = (h ^ b[i]) * 16777619u;
++    }
++    sVh = h;
++}
++static int vh_on(void) {
++    if (sVhOn < 0) {
++        sVhOn = getenv("BT4_VU_PIPE_HASH") != NULL && atoi(getenv("BT4_VU_PIPE_HASH")) != 0;
++    }
++    return sVhOn && !GS_NO_PICTURE;
++}
++static void vh_draw(int kind, int a, int ctx, const float *v, uint32_t count, const float *c, uint32_t nconst, uint32_t vbytes) {
++    int32_t k[4] = {kind, a, ctx, (int32_t)count};
++    vh_add(k, sizeof k);
++    vh_add(c, nconst * 4);
++    vh_add(v, count * vbytes);
++}
++#define VR_PAY(h) ((uint8_t *)(h) + sizeof(VrHead))
++#define VR_RND(n) (((uint32_t)(n) + sizeof(VrHead) + 15u) & ~15u)
++
++void VuOut_Gif(const void *p, uint32_t qwc) {
++    if (sVrRec) {
++        uint32_t n = VR_RND(qwc * 16);
++        uint8_t *r = vr_reserve(n);
++        memcpy(VR_PAY(r), p, qwc * 16);
++        vr_commit(r, VR_GIF, n, (int32_t)qwc, 0);
++    } else {
++        if (vh_on()) {
++            vh_add(p, qwc * 16);
++        }
++        Gs_Gif((const uint8_t *)p, qwc);
++    }
++}
++void VuOut_Reg(uint32_t reg, uint64_t value) {
++    if (sVrRec) {
++        uint32_t n = VR_RND(8);
++        uint8_t *r = vr_reserve(n);
++        memcpy(VR_PAY(r), &value, 8);
++        vr_commit(r, VR_REG, n, (int32_t)reg, 0);
++    } else {
++        if (vh_on()) {
++            vh_add(&reg, 4);
++            vh_add(&value, 8);
++        }
++        Gs_RegWrite(reg, value);
++    }
++}
++static int vr_ctx(int ctx) { return ctx >= 0 ? ctx : (int)((gGs.prim >> 9) & 1); }
++/* (a draw: count, the constants (nconst floats), the vertices (vbytes each)) */
++static void vr_draw(uint32_t type, int a, int ctx, const float *v, uint32_t count, const float *c, uint32_t nconst, uint32_t vbytes) {
++    uint32_t n = VR_RND(16 + nconst * 4 + count * vbytes);
++    uint8_t *r = vr_reserve(n), *p = VR_PAY(r);
++    memcpy(p, &count, 4);
++    memcpy(p + 16, c, nconst * 4);
++    memcpy(p + 16 + nconst * 4, v, count * vbytes);
++    vr_commit(r, type, n, a, ctx);
++}
++void VuOut_DrawVu0(int layer, int ctx, const float *v, uint32_t count, const float *c) {
++    if (sVrRec) {
++        vr_draw(VR_VU0, layer, ctx, v, count, c, 96, 48);
++    } else {
++        if (vh_on()) {
++            vh_draw(0, layer, vr_ctx(ctx), v, count, c, 96, 48);
++        }
++        GsGpu_DrawVu0(layer, vr_ctx(ctx), v, count, c);
++    }
++}
++void VuOut_DrawVu4(int ctx, const float *v, uint32_t count, const float *c) {
++    if (sVrRec) {
++        vr_draw(VR_VU4, 0, ctx, v, count, c, 16, 48);
++    } else {
++        if (vh_on()) {
++            vh_draw(4, 0, vr_ctx(ctx), v, count, c, 16, 48);
++        }
++        GsGpu_DrawVu4(vr_ctx(ctx), v, count, c);
++    }
++}
++void VuOut_DrawVu6(int ctx, const float *v, uint32_t count, const float *c) {
++    if (sVrRec) {
++        vr_draw(VR_VU6, 0, ctx, v, count, c, 80, 64);
++    } else {
++        if (vh_on()) {
++            vh_draw(6, 0, vr_ctx(ctx), v, count, c, 80, 64);
++        }
++        GsGpu_DrawVu6(vr_ctx(ctx), v, count, c);
++    }
++}
++/* (vif: DIRECT data, by its place in the list copy) */
++static void vr_gif_list(const uint32_t *p, uint32_t qwc) {
++    if (sVrRec) {
++        uint32_t n = VR_RND(sizeof(const void *));
++        uint8_t *r = vr_reserve(n);
++        memcpy(VR_PAY(r), &p, sizeof p);
++        vr_commit(r, VR_GIFREF, n, (int32_t)qwc, 0);
++    } else {
++        Gs_Gif((const uint8_t *)p, qwc);
++    }
++}
++static void *vupipe_thread(void *arg) {
++    extern void GsVu1_FrameEnd(void);
++    extern int GsDraw_SkipFor(int behind); /* gs_draw.c */
++    (void)arg;
++    for (;;) {
++        VpJob j;
++        size_t at = 0;
++        int skip;
++        uint8_t *r;
++        if (!vr_job()) {
++            vr_wait(&sVrWaitA, vr_job);
++            continue;
++        }
++        __sync_synchronize();
++        j = sVpQ[sVpTaken & 7];
++        skip = GsDraw_SkipFor(j.behind);
++        r = vr_reserve(VR_RND(0));
++        vr_commit(r, VR_START, VR_RND(0), skip, j.resim);
++        gVuNoPicture = j.resim || skip;
++        sVrRec = 1;
++        while (at < j.used) { /* (as run_frozen) */
++            const uint32_t *b = j.fz + at;
++            if (b[7] == 2) {
++                chain_block(b + 2, (const uint32_t *)((const uint8_t *)j.fz + b[6]), b[0], (int)b[1]);
++                at += 8;
++                continue;
++            }
++            if (b[7] == 1) {
++                chain_block(b + 2, (const uint32_t *)(uintptr_t)b[6], b[0], (int)b[1]);
++                at += 8;
++                continue;
++            }
++            chain_block(b + 2, (const uint32_t *)((const uint8_t *)(b + 8) + b[6]), b[0], (int)b[1]);
++            at += 8 + (size_t)((b[6] + b[0] * 16 + 31) & ~31u) / 4;
++        }
++        GsVu1_FrameEnd();
++        sVrRec = 0;
++        r = vr_reserve(VR_RND(0));
++        vr_commit(r, VR_END, VR_RND(0), 0, 0);
++        __sync_synchronize();
++        sVpTaken++;
++    }
++    return NULL;
++}
++static int vupipe_on(void) {
++    if (sVpOn < 0) {
++        extern int Port_ThreadCore0(void *(*fn)(void *), void *arg) __attribute__((weak));
++        extern int gGsSkipByPipe; /* gs_draw.c */
++        sVpOn = Port_ThreadCore0 != NULL && getenv("BT4_VU_PIPE") != NULL && atoi(getenv("BT4_VU_PIPE")) != 0 &&
++                (sVr = malloc(VR_CAP)) != NULL && Port_ThreadCore0(vupipe_thread, NULL);
++        gGsSkipByPipe = sVpOn;
++        if (sVpOn) {
++            fprintf(stderr, "bt4: the list's walk runs on core 0 (BT4_VU_PIPE)\n");
++        }
++    }
++    return sVpOn;
++}
++/* (the game's thread, as it hands a list over to the render thread) */
++static void vupipe_post(const uint32_t *fz, size_t used, int resim, int behind) {
++    VpJob *j;
++    if (!vupipe_on()) {
++        return;
++    }
++    j = &sVpQ[sVpPosted & 7];
++    j->fz = fz;
++    j->used = used;
++    j->resim = resim;
++    j->behind = behind;
++    __sync_synchronize();
++    sVpPosted++;
++    if (sVrWaitA) {
++        vr_kick();
++    }
++}
++/* (the render thread, before a list: 1 when its walk is on core 0; the frame skip it decided set) */
++static int vupipe_begin(void) {
++    const VrHead *h;
++    if (sVpOn <= 0 || sVpRun == sVpPosted) {
++        return 0;
++    }
++    h = vr_next();
++    if (h->type == VR_START) {
++        gsSkipFrame = h->a;
++    }
++    vr_done(h);
++    sVpRun++;
++    return 1;
++}
++/* (the render thread: the list's records, replayed, up to its end) */
++static void vupipe_replay(void) {
++    for (;;) {
++        const VrHead *h = vr_next();
++        const uint8_t *p = VR_PAY(h);
++        uint32_t count;
++        switch (h->type) {
++        case VR_GIFREF: {
++            const uint32_t *w;
++            memcpy(&w, p, sizeof w);
++            sStat[2] += (uint32_t)h->a;
++            sRsGif += rstat_on();
++            if (vh_on()) {
++                vh_add(w, (uint32_t)h->a * 16);
++            }
++            Gs_Gif((const uint8_t *)w, (uint32_t)h->a);
++            break;
++        }
++        case VR_GIF:
++            if (vh_on()) {
++                vh_add(p, (uint32_t)h->a * 16);
++            }
++            Gs_Gif(p, (uint32_t)h->a);
++            break;
++        case VR_REG: {
++            uint64_t v;
++            uint32_t reg = (uint32_t)h->a;
++            memcpy(&v, p, 8);
++            if (vh_on()) {
++                vh_add(&reg, 4);
++                vh_add(&v, 8);
++            }
++            Gs_RegWrite((uint32_t)h->a, v);
++            break;
++        }
++        case VR_VU0:
++            memcpy(&count, p, 4);
++            if (vh_on()) {
++                vh_draw(0, h->a, vr_ctx(h->b), (const float *)(p + 16 + 96 * 4), count, (const float *)(p + 16), 96, 48);
++            }
++            GsGpu_DrawVu0(h->a, vr_ctx(h->b), (const float *)(p + 16 + 96 * 4), count, (const float *)(p + 16));
++            break;
++        case VR_VU4:
++            memcpy(&count, p, 4);
++            if (vh_on()) {
++                vh_draw(4, 0, vr_ctx(h->b), (const float *)(p + 16 + 16 * 4), count, (const float *)(p + 16), 16, 48);
++            }
++            GsGpu_DrawVu4(vr_ctx(h->b), (const float *)(p + 16 + 16 * 4), count, (const float *)(p + 16));
++            break;
++        case VR_VU6:
++            memcpy(&count, p, 4);
++            if (vh_on()) {
++                vh_draw(6, 0, vr_ctx(h->b), (const float *)(p + 16 + 80 * 4), count, (const float *)(p + 16), 80, 64);
++            }
++            GsGpu_DrawVu6(vr_ctx(h->b), (const float *)(p + 16 + 80 * 4), count, (const float *)(p + 16));
++            break;
++        case VR_END:
++            vr_done(h);
++            return;
++        default:
++            break;
++        }
++        vr_done(h);
++    }
++}
++
+ static int ahead_on(void) {
+     if (sAhead < 0) {
+         sAhead = getenv("BT4_LIST_AHEAD") != NULL && atoi(getenv("BT4_LIST_AHEAD")) != 0;
+@@ -2772,6 +3168,7 @@
+                 extern void GsGpu_InterpHurry(int on);
+                 GsGpu_InterpHurry(0);
+             }
++            sVpThisList = vupipe_begin();
+             {
+                 uint64_t r0 = stat_on() ? now_ns() : 0;
+                 int sk = GS_NO_PICTURE ? 1 : 0;
+@@ -3438,6 +3835,7 @@
+                 sPendList.used = sFrozenUsed;
+                 sPendList.valid = 1;
+                 prehash_post(sFzAl[sFzCur], sFrozenUsed, sFzCur);
++                vupipe_post(sFzAl[sFzCur], sFrozenUsed, gPortResim, sPendList.behind);
+                 sPendRegFrom = sPendRegN;
+                 Port_TL(36, sPendRegN); /* (the writes queued so far come before it) */
+                 pthread_mutex_unlock(&sLock);
+@@ -3447,6 +3845,10 @@
+             sRunFz = sFrozen;
+             sRunUsed = sFrozenUsed;
+             pthread_mutex_unlock(&sLock);
++            {
++                extern int Port_PaceBehindUs(void); /* plat_stub.c */
++                vupipe_post(sFrozen, sFrozenUsed, gPortResim, Port_PaceBehindUs());
++            }
+             if (prehash_now()) { /* (also a list the render thread starts at once; BT4_PREHASH=1: only those that wait) */
+                 prehash_post(sFrozen, sFrozenUsed, sFzCur);
+             }
+@@ -3595,6 +3997,12 @@
+     sListWalk = 1;
+     const uint32_t *fz = sRunFz != NULL ? sRunFz : sFrozen;
+     size_t used = sRunFz != NULL ? sRunUsed : sFrozenUsed;
++    if (sVpThisList) { /* (BT4_VU_PIPE: walked on core 0) */
++        vupipe_replay();
++        used = 0;
++    } else {
++        gVuNoPicture = GS_NO_PICTURE;
++    }
+     while (at < used) {
+         const uint32_t *b = fz + at;
+         if (b[7] == 2) { /* (the same data as an earlier block of this list: its copy) */
+@@ -3649,6 +4057,7 @@
+ 
+     gGsResim = gPortResim;
+     GsGpu_ListStart();
++    gVuNoPicture = GS_NO_PICTURE;
+     sListWalk = 1;
+     walk_chain(tadr, tte, chain_block);
+     chain_end();
+@@ -3694,8 +4103,14 @@
+     }
+     memset(sPix, 0, sizeof(sPix));
+     memset(sStat, 0, sizeof(sStat));
++    if (vh_on()) {
++        fprintf(stderr, "vpipe hash: list %u: %08x\n", sListNo, sVh);
++    }
++    sVh = 2166136261u;
+     sListNo++;
+-    GsVu1_FrameEnd();
++    if (!sVpThisList) {
++        GsVu1_FrameEnd(); /* (BT4_VU_PIPE: done by the walk on core 0) */
++    }
+     if (rstat_on()) {
+         extern uint32_t gsDrawCount; /* gs_draw.c */
+         sRsDraws += (uint32_t)gsDrawCount;
+--- a/port/src/gs/gs_vu1.c
++++ b/port/src/gs/gs_vu1.c
+@@ -18,6 +18,18 @@
+ #include <string.h>
+ #include <time.h>
+ #include "gs_internal.h"
++/* WiiU-PORT-LAB: what the vertex unit sends the GS (GIF packets, register writes, the shader versions' draws) goes
++   through gs_core.c's VuOut_*: at once, or (BT4_VU_PIPE) recorded for the render thread while this side runs ahead
++   on core 0. VU_CTX_PRIM: the context of the PRIM in force when the draw reaches the GS. VU_NO_PICTURE: this
++   side's own copy of GS_NO_PICTURE for the list it is walking. */
++void VuOut_Gif(const void *p, uint32_t qwc);
++void VuOut_Reg(uint32_t reg, uint64_t value);
++void VuOut_DrawVu0(int layer, int ctx, const float *vertices, uint32_t count, const float *consts);
++void VuOut_DrawVu4(int ctx, const float *vertices, uint32_t count, const float *consts);
++void VuOut_DrawVu6(int ctx, const float *vertices, uint32_t count, const float *consts);
++extern int gVuNoPicture;
++#define VU_CTX_PRIM (-1)
++#define VU_NO_PICTURE gVuNoPicture
+ 
+ /* WiiU-PORT-LAB: BT4_RENDER_STATS: the vertex program stage split by program (keyed by its size in instructions)
+    and, inside the shader versions, the time in the GIF interpreter (TEX0 packets) and in the GPU back end's draw. */
+@@ -114,7 +126,7 @@
+     if (on < 0) {
+         on = getenv("BT4_VU_LAZY") == NULL || atoi(getenv("BT4_VU_LAZY")) != 0;
+     }
+-    if (!on || !GS_NO_PICTURE || (cmd & 0x1F) != 0x0C || vu.mode != 0 || (vu.cl ? vu.cl : 1) != (vu.wl ? vu.wl : 1)) {
++    if (!on || !VU_NO_PICTURE || (cmd & 0x1F) != 0x0C || vu.mode != 0 || (vu.cl ? vu.cl : 1) != (vu.wl ? vu.wl : 1)) {
+         return 0;
+     }
+     if (sLazyN == sizeof sLazy / sizeof sLazy[0]) {
+@@ -322,7 +334,7 @@
+             break;
+         }
+     }
+-    Gs_Gif(buf, len / 16);
++    VuOut_Gif(buf, len / 16);
+ }
+ 
+ #define DEST(n) ((dest >> (3 - (n))) & 1) /* field order in the instruction: x y z w */
+@@ -612,10 +624,10 @@
+     for (layer = 0; layer < 2; layer++) {
+         memcpy(pkt, &vu.mem[top * 16], 16);
+         memcpy(pkt + 16, &vu.mem[(top + 1 + (uint32_t)layer) * 16], 16);
+-        VT(sVstGifNs, Gs_Gif(pkt, 2)); /* the layer's TEX0 */
++        VT(sVstGifNs, VuOut_Gif(pkt, 2)); /* the layer's TEX0 */
+         memcpy(tag, &vu.mem[(top + 3 + (uint32_t)layer) * 16], 16);
+-        VT(sVstRegNs, Gs_RegWrite(0, (tag[0] >> 47) & 0x7FF)); /* PRIM from the tag */
+-        VT(sVstDrawNs, GsGpu_DrawVu0(layer, (int)((tag[0] >> 56) & 1), (const float *)&vu.mem[(top + 5) * 16], count, (const float *)vu.mem));
++        VT(sVstRegNs, VuOut_Reg(0, (tag[0] >> 47) & 0x7FF)); /* PRIM from the tag */
++        VT(sVstDrawNs, VuOut_DrawVu0(layer, (int)((tag[0] >> 56) & 1), (const float *)&vu.mem[(top + 5) * 16], count, (const float *)vu.mem));
+     }
+     sStatKicks++;
+     return 1;
+@@ -643,10 +655,10 @@
+     for (layer = 0; layer < 2; layer++) {
+         memcpy(pkt, &vu.mem[top * 16], 16);
+         memcpy(pkt + 16, layer == 0 ? &vu.mem[(top + 1) * 16] : &vu.mem[26 * 16], 16);
+-        VT(sVstGifNs, Gs_Gif(pkt, 2)); /* the layer's TEX0 */
++        VT(sVstGifNs, VuOut_Gif(pkt, 2)); /* the layer's TEX0 */
+         memcpy(tag, &vu.mem[(top + 3 + (uint32_t)layer) * 16], 16);
+-        VT(sVstRegNs, Gs_RegWrite(0, (tag[0] >> 47) & 0x7FF)); /* PRIM from the tag */
+-        VT(sVstDrawNs, GsGpu_DrawVu0(layer == 0 ? 0 : 5, (int)((tag[0] >> 56) & 1), (const float *)&vu.mem[(top + 5) * 16], count, (const float *)vu.mem));
++        VT(sVstRegNs, VuOut_Reg(0, (tag[0] >> 47) & 0x7FF)); /* PRIM from the tag */
++        VT(sVstDrawNs, VuOut_DrawVu0(layer == 0 ? 0 : 5, (int)((tag[0] >> 56) & 1), (const float *)&vu.mem[(top + 5) * 16], count, (const float *)vu.mem));
+     }
+     sStatKicks++;
+     return 1;
+@@ -667,9 +679,9 @@
+     if (count < 3 || top + 3 + count * 3 > 1024) {
+         return 0;
+     }
+-    VT(sVstGifNs, Gs_Gif(&vu.mem[top * 16], 2));
+-    VT(sVstRegNs, Gs_RegWrite(0, (tag[0] >> 47) & 0x7FF));
+-    VT(sVstDrawNs, GsGpu_DrawVu4((int)((tag[0] >> 56) & 1), (const float *)&vu.mem[(top + 3) * 16], count, (const float *)vu.mem));
++    VT(sVstGifNs, VuOut_Gif(&vu.mem[top * 16], 2));
++    VT(sVstRegNs, VuOut_Reg(0, (tag[0] >> 47) & 0x7FF));
++    VT(sVstDrawNs, VuOut_DrawVu4((int)((tag[0] >> 56) & 1), (const float *)&vu.mem[(top + 3) * 16], count, (const float *)vu.mem));
+     sStatKicks++;
+     return 1;
+ }
+@@ -695,11 +707,11 @@
+     memcpy(&consts[0], &vu.mem[0], 10 * 16);          /* bones and pivots: as in program 0 */
+     memcpy(&consts[56], &vu.mem[11 * 16], 4 * 16);    /* screen matrix: program 0 has it at 14..17 */
+     memcpy(&consts[88], &vu.mem[10 * 16], 16);        /* colour: program 0's layer 0 colour at 22 */
+-    VT(sVstGifNs, Gs_Gif(&vu.mem[top * 16], 2));
+-    VT(sVstRegNs, Gs_RegWrite(0, (tag[0] >> 47) & 0x7FF)); /* PRIM from the tag */
++    VT(sVstGifNs, VuOut_Gif(&vu.mem[top * 16], 2));
++    VT(sVstRegNs, VuOut_Reg(0, (tag[0] >> 47) & 0x7FF)); /* PRIM from the tag */
+     /* the context is the one of the PRIM in force, not the tag's: the shadow passes run with PRMODECONT.AC = 0,
+        where the attributes (texturing, blending, context) come from PRMODE and the tag only gives the type */
+-    VT(sVstDrawNs, GsGpu_DrawVu0(2, (int)((gGs.prim >> 9) & 1), (const float *)&vu.mem[(top + 5) * 16], count, consts));
++    VT(sVstDrawNs, VuOut_DrawVu0(2, VU_CTX_PRIM, (const float *)&vu.mem[(top + 5) * 16], count, consts));
+     sStatKicks++;
+     return 1;
+ }
+@@ -733,9 +745,9 @@
+         memcpy(&consts[56], &vu.mem[4 * 16], 4 * 16);   /* screen matrix */
+         memcpy(&consts[91], &vu.mem[12 * 16 + 12], 4);  /* the mesh's alpha */
+     }
+-    VT(sVstGifNs, Gs_Gif(&vu.mem[top * 16], 2));
+-    VT(sVstRegNs, Gs_RegWrite(0, (tag[0] >> 47) & 0x7FF));
+-    VT(sVstDrawNs, GsGpu_DrawVu0(layer, (int)((tag[0] >> 56) & 1), (const float *)&vu.mem[(top + 3) * 16], count, consts));
++    VT(sVstGifNs, VuOut_Gif(&vu.mem[top * 16], 2));
++    VT(sVstRegNs, VuOut_Reg(0, (tag[0] >> 47) & 0x7FF));
++    VT(sVstDrawNs, VuOut_DrawVu0(layer, (int)((tag[0] >> 56) & 1), (const float *)&vu.mem[(top + 3) * 16], count, consts));
+     sStatKicks++;
+     return 1;
+ }
+@@ -751,8 +763,8 @@
+     if (count < 3 || top + 3 + count * 4 > 1024) {
+         return 0;
+     }
+-    VT(sVstRegNs, Gs_RegWrite(0, (tag[0] >> 47) & 0x7FF));
+-    VT(sVstDrawNs, GsGpu_DrawVu6((int)((gGs.prim >> 9) & 1), (const float *)&vu.mem[(top + 3) * 16], count, (const float *)vu.mem));
++    VT(sVstRegNs, VuOut_Reg(0, (tag[0] >> 47) & 0x7FF));
++    VT(sVstDrawNs, VuOut_DrawVu6(VU_CTX_PRIM, (const float *)&vu.mem[(top + 3) * 16], count, (const float *)vu.mem));
+     sStatKicks++;
+     return 1;
+ }
+@@ -765,7 +777,7 @@
+         dump = getenv("BT3_VU_DUMP") != NULL ? atoi(getenv("BT3_VU_DUMP")) : -2;
+         calls = getenv("BT3_VU_CALLS") != NULL;
+     }
+-    if (!GS_NO_PICTURE) {
++    if (!VU_NO_PICTURE) {
+         GsVu1_LazyFlush();
+     }
+     vu.top = vu.tops;
+@@ -777,7 +789,7 @@
+         vu.tops = vu.base + vu.ofst;
+         vu.dbf = 1;
+     }
+-    if (GS_NO_PICTURE) {
++    if (VU_NO_PICTURE) {
+         /* A frame that is only being re-run (rollback, an online session's silent start-up): the program is not
+            run. A vertex program's whole output is primitives for the GS, none of which would be drawn; what a
+            later frame's programs need (their code, the data unpacked for them, the registers above) is kept up
+@@ -889,7 +901,7 @@
+     uint64_t t0;
+     unsigned before, k;
+ 
+-    if (!vst_on() || GS_NO_PICTURE) {
++    if (!vst_on() || VU_NO_PICTURE) {
+         call_inner(addr);
+         return;
+     }
+--- a/port/src/gs/gs_draw.c
++++ b/port/src/gs/gs_draw.c
+@@ -6334,13 +6334,26 @@
+     Port_SettingSave("frame_skip", sSkipOn);
+ }
+ 
++/* WiiU-PORT-LAB: with BT4_VU_PIPE (gs_core.c) the list's walk on core 0 decides, as it starts the list, from how late
++   the game was at its hand-over (GsDraw_SkipFor), and the decision reaches the render thread with the list; the end
++   of the picture then leaves it alone. */
++int gGsSkipByPipe;
++static int skip_compute(int behind);
++int GsDraw_SkipFor(int behind) {
++    return skip_compute(behind);
++}
+ static void skip_decide(void) {
+     extern int Port_PaceBehindUs(void);        /* plat_stub.c */
++    extern int gGsListBehindUs; /* gs_core.c: measured at the hand-over, with the render thread */
++    if (gGsSkipByPipe) {
++        return;
++    }
++    gsSkipFrame = skip_compute(gGsListBehindUs >= 0 ? gGsListBehindUs : Port_PaceBehindUs());
++}
++static int skip_compute(int behind) {
+     extern volatile int gPortNetWindowClose;   /* (any picture the settings or online window waits for is shown) */
+     extern int gPortOverlayOpen;
+     extern int Port_TagCatchup(void);
+-    extern int gGsListBehindUs; /* gs_core.c: measured at the hand-over, with the render thread */
+-    int behind = gGsListBehindUs >= 0 ? gGsListBehindUs : Port_PaceBehindUs();
+     int skip = GsDraw_FrameSkip() && getenv("BT3_UNCAPPED") == NULL && getenv("BT3_SHOT") == NULL && !gPortOverlayOpen &&
+                behind > (int)(Port_BlankNs() / 1000ull) && sSkipRun < 4;
+ 
+@@ -6357,11 +6370,11 @@
+     (void)gPortNetWindowClose;
+     sSkipRun = skip ? sSkipRun + 1 : 0;
+     sSkipped += (unsigned)skip;
+-    gsSkipFrame = skip;
+     if (getenv("BT3_GS_VERBOSE") != NULL && gGsFrame % 120 == 0 && sSkipped != 0) {
+         fprintf(stderr, "skip: %u ticks were not shown in the last 120 pictures (the game was %d.%d ms behind just now)\n", sSkipped, behind / 1000, behind / 100 % 10);
+         sSkipped = 0;
+     }
++    return skip;
+ }
+ 
+ void GsGpu_FrameEnd(void) {

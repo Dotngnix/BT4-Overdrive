@@ -1,0 +1,171 @@
+WiiU-PORT-LAB: Vertex program draws: index loops in locals with their lines claimed by dcbz, uniform words copied in line, CLUT hashed a row at a time; render thread profile gate for drawn lists
+
+--- a/port/src/gs/gs_draw.c
++++ b/port/src/gs/gs_draw.c
+@@ -481,6 +481,16 @@
+     }
+     /* Match the decoder's CLUT coordinates. PSMT4 uses two rows of eight,
+        not the first row of a sixteen-column PSMT8 palette. */
++    if (cpsm == 0x00) { /* WiiU-PORT-LAB: a row at a time (Gs_VramReadRow: the same values; per entry it was ~2.5 % of
++                           the render thread in the console's drawn lists) */
++        uint32_t row[16], w = count == 16 ? 8 : 16, y, x;
++        for (y = 0; y < count / w; y++) {
++            Gs_VramReadRow(cbp, 1, cpsm, y, w, row);
++            for (x = 0; x < w; x++) {
++                h = (h ^ row[x]) * 16777619u;
++            }
++        }
++    } else
+     for (i = 0; i < count; i++) {
+         uint32_t x = count == 16 ? i & 7 : i & 15;
+         uint32_t y = count == 16 ? i >> 3 : i >> 4;
+@@ -2864,14 +2874,23 @@
+     if (depth_frac()) { u.misc[2] = -u.misc[2]; }
+     d.vu = 3;
+     d.first = gsVuIdxCount;
+-    for (i = 0; i + 2 < count; i++) { /* strip -> triangles, without the flagged ones */
+-        memcpy(&flag, &vertices[(i + 2) * 16 + 3], 4);
+-        if (flag & 0xFFFF) {
+-            continue;
++    {   /* (the array, its count and the first vertex in locals: through the globals every index stored was
++           followed by loading them again, the store possibly being to them) */
++        uint32_t *ix = gsVuIdx, n = gsVuIdxCount, v0 = gsVuVertCount;
++        extern void Port_ClaimFresh(void *dst, uint32_t n) __attribute__((weak)); /* (wiiu/upload_rt.c) */
++        if (Port_ClaimFresh != NULL) {
++            Port_ClaimFresh(&ix[n], (count - 2) * 3 * 4); /* (the lines the triangles fill whole: not read first) */
+         }
+-        for (k = 0; k < 3; k++) {
+-            gsVuIdx[gsVuIdxCount++] = gsVuVertCount + i + k;
++        for (i = 0; i + 2 < count; i++) { /* strip -> triangles, without the flagged ones */
++            memcpy(&flag, &vertices[(i + 2) * 16 + 3], 4);
++            if (flag & 0xFFFF) {
++                continue;
++            }
++            for (k = 0; k < 3; k++) {
++                ix[n++] = v0 + i + k;
++            }
+         }
++        gsVuIdxCount = n;
+     }
+     d.count = gsVuIdxCount - d.first;
+     if (d.count == 0) {
+@@ -2924,10 +2943,19 @@
+     if (depth_frac()) { u.misc[2] = -u.misc[2]; }
+     d.vu = 2;
+     d.first = gsVuIdxCount;
+-    for (i = 0; i + 2 < count; i++) { /* strip -> triangles */
+-        for (k = 0; k < 3; k++) {
+-            gsVuIdx[gsVuIdxCount++] = gsVuVertCount + i + k;
++    {   /* (locals: see GsGpu_DrawVu6) */
++        uint32_t *ix = gsVuIdx, n = gsVuIdxCount, v0 = gsVuVertCount;
++        extern void Port_ClaimFresh(void *dst, uint32_t n) __attribute__((weak)); /* (wiiu/upload_rt.c) */
++        if (Port_ClaimFresh != NULL) {
++            Port_ClaimFresh(&ix[n], (count - 2) * 3 * 4); /* (the lines the triangles fill whole: not read first) */
++        }
++        for (i = 0; i + 2 < count; i++) { /* strip -> triangles */
++            ix[n] = v0 + i;
++            ix[n + 1] = v0 + i + 1;
++            ix[n + 2] = v0 + i + 2;
++            n += 3;
+         }
++        gsVuIdxCount = n;
+     }
+     d.count = gsVuIdxCount - d.first;
+     {   /* WiiU-PORT-LAB: on the Wii U into the frame's array without reading its lines first (wiiu/upload_rt.c):
+@@ -2954,6 +2982,15 @@
+     gsDraws[gsDrawCount++] = d;
+ }
+ 
++static inline void copy_words(float *d, const float *src, unsigned n) {
++    uint32_t *o = (uint32_t *)d;
++    const uint32_t *i = (const uint32_t *)src;
++    unsigned k;
++    for (k = 0; k < n; k++) {
++        o[k] = i[k];
++    }
++}
++
+ /* Vertex program 0 as a shader: one strip of the fighters' models (see shaders/vu0.vert and gs_vu1.c). The strip
+    becomes a triangle list of the program's own 48-byte vertices; the constants go into a uniform block. */
+ void GsGpu_DrawVu0(int layer, int ctx, const float *vertices, uint32_t count, const float *consts) {
+@@ -2981,14 +3018,16 @@
+         d.pipeline = pipeline_get(ctx, 0, 1, 1);
+     }
+     date_snapshot(&d);
+-    memcpy(u.boneA, &consts[0], 64);
+-    memcpy(u.boneB, &consts[16], 64);
+-    memcpy(u.pivotA, &consts[32], 16);
+-    memcpy(u.pivotB, &consts[36], 16);
+-    memcpy(u.screen, &consts[56], 64);
++    /* (word copies in line: the build has -fno-builtin, so each memcpy here was a call; ~3 % of the render thread
++       in the console's drawn lists) */
++    copy_words(u.boneA, &consts[0], 16);
++    copy_words(u.boneB, &consts[16], 16);
++    copy_words(u.pivotA, &consts[32], 4);
++    copy_words(u.pivotB, &consts[36], 4);
++    copy_words(u.screen, &consts[56], 16);
+     u.light[0] = consts[40]; u.light[1] = consts[44]; u.light[2] = consts[48]; u.light[3] = consts[52];
+-    memcpy(u.color0, &consts[88], 16);
+-    memcpy(u.color1, &consts[92], 16);
++    copy_words(u.color0, &consts[88], 4);
++    copy_words(u.color1, &consts[92], 4);
+     u.misc[0] = (float)(gGs.xyoffset[ctx] & 0xFFFF) / 16.0f;
+     u.misc[1] = (float)((gGs.xyoffset[ctx] >> 32) & 0xFFFF) / 16.0f;
+     u.misc[2] = ((gGs.zbuf[ctx] >> 24) & 15) == 0 ? 4294967295.0f : ((gGs.zbuf[ctx] >> 24) & 15) == 1 ? 16777215.0f : 65535.0f;
+@@ -2997,17 +3036,26 @@
+     u.light2[0] = consts[41]; u.light2[1] = consts[45]; u.light2[2] = consts[49]; u.light2[3] = consts[53];
+     d.vu = 1;
+     d.first = gsVuIdxCount;
+-    for (i = 0; i + 2 < count; i++) { /* strip -> triangles */
+-        if (layer == 4) { /* debris: a flagged vertex does not complete a triangle */
+-            uint32_t flag;
+-            memcpy(&flag, &vertices[(i + 2) * 12 + 3], 4);
+-            if (flag & 0xFFFF) {
+-                continue;
+-            }
+-        }
+-        for (k = 0; k < 3; k++) {
+-            gsVuIdx[gsVuIdxCount++] = gsVuVertCount + i + k;
++    {   /* (locals: see GsGpu_DrawVu6) */
++        uint32_t *ix = gsVuIdx, n = gsVuIdxCount, v0 = gsVuVertCount;
++        extern void Port_ClaimFresh(void *dst, uint32_t n) __attribute__((weak)); /* (wiiu/upload_rt.c) */
++        if (Port_ClaimFresh != NULL) {
++            Port_ClaimFresh(&ix[n], (count - 2) * 3 * 4); /* (the lines the triangles fill whole: not read first) */
++        }
++        for (i = 0; i + 2 < count; i++) { /* strip -> triangles */
++            if (layer == 4) { /* debris: a flagged vertex does not complete a triangle */
++                uint32_t flag;
++                memcpy(&flag, &vertices[(i + 2) * 12 + 3], 4);
++                if (flag & 0xFFFF) {
++                    continue;
++                }
++            }
++            ix[n] = v0 + i;
++            ix[n + 1] = v0 + i + 1;
++            ix[n + 2] = v0 + i + 2;
++            n += 3;
+         }
++        gsVuIdxCount = n;
+     }
+     d.count = gsVuIdxCount - d.first;
+     {   /* WiiU-PORT-LAB: on the Wii U into the frame's array without reading its lines first (wiiu/upload_rt.c):
+--- a/port/src/gs/gs_core.c
++++ b/port/src/gs/gs_core.c
+@@ -2319,10 +2319,17 @@
+             {
+                 uint64_t r0 = stat_on() ? now_ns() : 0;
+                 int sk = GS_NO_PICTURE ? 1 : 0;
++                extern volatile int gPortProfGate __attribute__((weak)); /* (wiiu_main.c: BT4_PROF_GATE) */
+                 sRst = sRstAll[sk];
++                if (&gPortProfGate != NULL) {
++                    gPortProfGate = !sk;
++                }
+                 RS0();
+                 run_frozen();
+                 RS1(4);
++                if (&gPortProfGate != NULL) {
++                    gPortProfGate = 0;
++                }
+                 if (rs0_ != 0) {
+                     static unsigned lists;
+                     sRstLists[sk]++;

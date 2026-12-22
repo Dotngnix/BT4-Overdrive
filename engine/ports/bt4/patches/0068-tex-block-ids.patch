@@ -1,0 +1,218 @@
+WiiU-PORT-LAB: bt4 wiiu: textures keyed on what wrote their GS blocks instead of hashing their pages again
+BT4_TEX_BLOCKID (on unless =0); BT4_TEX_BLOCKID_CHECK=1: 53248 keys checked, 0 differed. Demo pairing 1: ~25.1 -> ~26.4 pictures/s.
+
+--- a/port/src/gs/gs_core.c
++++ b/port/src/gs/gs_core.c
+@@ -47,6 +47,16 @@
+ 
+ GsState gGs;
+ uint32_t gGsPageGen[512];
++/* WiiU-PORT-LAB: BT4_TEX_BLOCKID (on unless =0). Per 256-byte block of GS memory, what wrote its content: a deferred
++   upload that covered the block whole and whose data's hash is known (that hash with the upload's place and shape
++   and the block's number), 0 when not known (written by anything else, or in part). Equal ids, equal content: the
++   texture cache keys a texture on its blocks' ids (gs_draw.c tex_id_gen) instead of hashing its pages again each
++   time the game sends its textures anew. */
++uint64_t gGsBlkId[16384];
++static uint32_t sIdSt[3]; /* (BT4_RENDER_STATS: blocks given an id, not for unknown data, not as written in part) */
++static void blkid_clear_page(uint32_t pg) {
++    memset(&gGsBlkId[(pg & 511) * 32], 0, 32 * sizeof(uint64_t));
++}
+ uint32_t gGsVramGen;
+ unsigned gGsFbUploads; /* bit 0 / 1: pixels were uploaded into display buffer 0 / 0x70 since the back end last looked */
+ int gGsResim; /* replay status captured with the list, never read live from the game thread */
+@@ -271,6 +281,20 @@
+     }
+ }
+ 
++/* WiiU-PORT-LAB: the number of the block holding pixel (x, y), without touching anything (as Gs_BlockPtr) */
++uint32_t Gs_BlockNum(uint32_t bp, uint32_t bw, uint32_t psm, uint32_t x, uint32_t y) {
++    if (bw == 0) {
++        bw = 1;
++    }
++    if (psm == 0x13) {
++        return (bp + ((y >> 1) & ~0x1Fu) * (bw >> 1) + ((x >> 2) & ~0x1Fu) + kBlock32[(y >> 4) & 3][(x >> 4) & 7]) & 0x3FFF;
++    }
++    if (psm == 0x14) {
++        return (bp + ((y >> 2) & ~0x1Fu) * (bw >> 1) + ((x >> 2) & ~0x1Fu) + kBlock16[(y >> 4) & 7][(x >> 5) & 3]) & 0x3FFF;
++    }
++    return (bp + (y & ~0x1Fu) * bw + ((x >> 1) & ~0x1Fu) + kBlock32[(y >> 3) & 3][(x >> 3) & 7]) & 0x3FFF;
++}
++
+ const uint8_t *Gs_BlockPtr(uint32_t bp, uint32_t bw, uint32_t psm, uint32_t x, uint32_t y) {
+     uint32_t bn;
+ 
+@@ -329,6 +353,7 @@
+     for (i = 0; i < 512; i++) {
+         gGsPageGen[i] = sKept.gen[i] != 0 ? sKept.gen[i] + sMoved : 0;
+     }
++    memset(gGsBlkId, 0, sizeof(gGsBlkId));
+     gGsVramGen++;
+     GsVu1_StateKeep(1);
+     if (sGpu) {
+@@ -1054,6 +1079,8 @@
+                 draw_sprite(sf, ctx, &gs.vtx[0], &gs.vtx[1]);
+                 gGsPageGen[fb]++;
+                 gGsPageGen[(fb + 1) & 511]++;
++                blkid_clear_page(fb);
++                blkid_clear_page(fb + 1);
+                 gGsVramGen++;
+             } else if (kick) {
+                 if (sGpu) { GsGpu_Draw(6, ctx, gs.vtx); } else { draw_sprite(sf, ctx, &gs.vtx[0], &gs.vtx[1]); }
+@@ -1287,6 +1314,7 @@
+         uint32_t last = dbp / 32 + ((gs.ty + gs.th) * rowbytes + 8191) / 8192;
+         for (i = first; i <= last && !sPendApplying; i++) { /* (a pending upload written: pend_apply_blocks counts it) */
+             gGsPageGen[i & 511]++;
++            blkid_clear_page(i);
+         }
+         if (!sPendApplying) {
+             gGsVramGen++;
+@@ -1862,6 +1890,19 @@
+             for (i = r->first; i <= r->last; i++) {
+                 sPendCnt[i & 511]++;
+                 gGsPageGen[i & 511]++; /* (the pages' content changed for whoever keys on their generation) */
++                {
++                    uint32_t mm, wh = r->m->whole[i - r->first];
++                    uint64_t base = r->hknown || r->blob != NULL ? (r->blob != NULL ? r->blob->hash : r->h) : 0;
++                    if (base != 0) {
++                        base = (base ^ ((uint64_t)r->dbp << 40 | (uint64_t)r->dbw << 34 | (uint64_t)r->dpsm << 28)) * 0x9E3779B97F4A7C15ull;
++                        base ^= ((uint64_t)r->tx << 48 | (uint64_t)r->ty << 32 | (uint64_t)r->tw << 16 | r->th) * 0xC2B2AE3D27D4EB4Full;
++                    }
++                    for (mm = r->m->mask[i - r->first]; mm != 0; mm &= mm - 1) {
++                        uint32_t b = ((i & 511) * 32 + (uint32_t)__builtin_ctz(mm)) & 0x3FFF;
++                        gGsBlkId[b] = (base != 0 && (wh >> __builtin_ctz(mm) & 1)) ? ((base ^ b * 0x100000001B3ull) | 1) : 0;
++                        sIdSt[gGsBlkId[b] != 0 ? 0 : base == 0 ? 1 : 2]++;
++                    }
++                }
+                 sVirtGen[i & 511]++;
+             }
+             gGsVramGen++;
+@@ -3476,7 +3517,13 @@
+                         sResB[0] = sResB[1] = sResDropB[0] = sResDropB[1] = 0;
+                         sRsCalls = sRsGif = sRsDraws = 0;
+                         {
+-                            extern unsigned gRsTexCalls, gRsTexRehash, gRsTexMade; /* gs_draw.c */
++                            extern unsigned gRsTexCalls, gRsTexRehash, gRsTexMade, gRsTexIdGen; /* gs_draw.c */
++                            extern unsigned gRsIdWhy[4];
++                            fprintf(stderr, "render stats: texture keys from block ids: %u a list; not: format %u, size %u, a block %u, palette %u; blocks given ids %u, unknown data %u, in part %u\n",
++                                    gRsTexIdGen / 60, gRsIdWhy[0] / 60, gRsIdWhy[1] / 60, gRsIdWhy[2] / 60, gRsIdWhy[3] / 60, sIdSt[0] / 60, sIdSt[1] / 60, sIdSt[2] / 60);
++                            gRsTexIdGen = 0;
++                            memset(gRsIdWhy, 0, sizeof(gRsIdWhy));
++                            memset(sIdSt, 0, sizeof(sIdSt));
+                             extern uint64_t gRsTexRehashNs, gRsTexMadeNs, gRsTexPackNs;
+                             fprintf(stderr, "render stats: textures a list: %u looked up, %u hashed again (%u us), %u made (%u us, of it pack lookup %u us)\n",
+                                     gRsTexCalls / 60, gRsTexRehash / 60, (unsigned)(gRsTexRehashNs / 60000), gRsTexMade / 60,
+--- a/port/src/gs/gs_draw.c
++++ b/port/src/gs/gs_draw.c
+@@ -1295,7 +1295,7 @@
+ 
+ /* WiiU-PORT-LAB: BT4_RENDER_STATS (gs_core.c prints them): texture_get's calls, the content hashes worked out again,
+    the textures made (cache misses) and the nanoseconds of each part */
+-unsigned gRsTexCalls, gRsTexRehash, gRsTexMade;
++unsigned gRsTexCalls, gRsTexRehash, gRsTexMade, gRsTexIdGen;
+ static uint64_t sRsSyncNs, sRsDecodeNs, sRsUploadNs, sRsPackNs1; /* (the texture being made: for the BT4_RENDER_STATS=2 line) */
+ uint64_t gRsTexRehashNs, gRsTexMadeNs, gRsTexPackNs;
+ /* WiiU-PORT-LAB: BT4_TEX_RAW (on unless =0). The texture cache's key hashes whole GS pages, so a texture sent again
+@@ -1345,6 +1345,51 @@
+     return h | 1;
+ }
+ 
++/* WiiU-PORT-LAB: BT4_TEX_BLOCKID (gs_core.c gGsBlkId): the texture's content key from what wrote each of its blocks
++   (and its palette's), without reading them; 0 when any of them is not known. Equal content, written the same way,
++   the same key; any other write to a block makes its id 0. (A key of its own kind: a texture decoded under it
++   is found under it again, not under its pages' hash.) */
++extern uint64_t gGsBlkId[16384];
++extern uint32_t Gs_BlockNum(uint32_t bp, uint32_t bw, uint32_t psm, uint32_t x, uint32_t y);
++static int blockid_on(void) {
++    static int on = -1;
++    if (on < 0) {
++        on = getenv("BT4_TEX_BLOCKID") == NULL || atoi(getenv("BT4_TEX_BLOCKID")) != 0;
++    }
++    return on;
++}
++unsigned gRsIdWhy[4]; /* (BT4_RENDER_STATS: no key from ids: format, size, a block, the palette) */
++static uint32_t clut_hash(uint32_t cbp, uint32_t cpsm, uint32_t count);
++static uint32_t tex_id_gen(uint32_t tbp, uint32_t tbw, uint32_t psm, uint32_t tw, uint32_t th, uint32_t bits, uint32_t cbp, uint32_t cpsm) {
++    uint32_t bw, bh, x, y;
++    uint64_t h = 0x6A09E667F3BCC909ull, id;
++    switch (psm) {
++    case 0x00: case 0x01: case 0x1B: case 0x24: case 0x2C: bw = 8; bh = 8; break;
++    case 0x13: bw = 16; bh = 16; break;
++    case 0x14: bw = 32; bh = 16; break;
++    default: gRsIdWhy[0]++; return 0;
++    }
++    if ((tbw ? tbw : 1) * 64 < tw || tw * th / (bw * bh) > 4096) {
++        gRsIdWhy[1]++;
++        return 0;
++    }
++    for (y = 0; y < th; y += bh) {
++        for (x = 0; x < tw; x += bw) {
++            if ((id = gGsBlkId[Gs_BlockNum(tbp, tbw, psm, x, y)]) == 0) {
++                gRsIdWhy[2]++;
++                return 0;
++            }
++            h = (h ^ id) * 0x100000001B3ull;
++            h ^= h >> 29;
++        }
++    }
++    if (bits <= 8) { /* (the palette by its content: palettes are small uploads, mostly in part of a block) */
++        h = (h ^ ((uint64_t)clut_hash(cbp, cpsm, bits == 8 ? 256 : 16) << 7 | cpsm)) * 0x100000001B3ull;
++        h ^= h >> 29;
++    }
++    return (uint32_t)(h ^ h >> 32) | 0x80000000u;
++}
++
+ static GsTex texture_get(int ctx, int menuHd) {
+     uint64_t t0 = gGs.tex0[ctx] & 0x1FFFFFFFFFFFFFFFull, texa = gGs.texa;
+     uint32_t tbp = t0 & 0x3FFF, tbw = (t0 >> 14) & 0x3F, psm = (t0 >> 20) & 0x3F, tw = 1u << ((t0 >> 26) & 15), th = 1u << ((t0 >> 30) & 15);
+@@ -1417,11 +1462,46 @@
+         } else {
+             uint64_t h0 = gpu_now();
+             gRsTexRehash++;
+-            for (i = 0; i <= pages; i++) {
+-                gen = (gen ^ Gs_PageHash(tbp / 32 + i)) * 16777619u + i;
+-            }
+-            if (bits <= 8) {
+-                gen = (gen ^ clut_hash(cbp, cpsm, bits == 8 ? 256 : 16)) * 16777619u;
++            gen = blockid_on() ? tex_id_gen(tbp, tbw, psm, tw, th, bits, cbp, cpsm) : 0;
++            if (gen != 0) {
++                static int check = -1; /* BT4_TEX_BLOCKID_CHECK=1: each key from ids checked: the same key, the same blocks (err.txt) */
++                gRsTexIdGen++;
++                if (check < 0) check = getenv("BT4_TEX_BLOCKID_CHECK") != NULL && atoi(getenv("BT4_TEX_BLOCKID_CHECK")) != 0;
++                if (check) {
++                    extern uint64_t Port_Hash64(const void *src, uint32_t n) __attribute__((weak));
++                    static struct { uint32_t gen, tbp; uint64_t own; } seen[4096];
++                    static unsigned n, bad;
++                    uint64_t own = 1;
++                    uint32_t bw = psm == 0x14 ? 32 : psm == 0x13 ? 16 : 8, bh = psm == 0x13 || psm == 0x14 ? 16 : 8, sl = (gen * 2654435761u ^ tbp) >> 20;
++                    for (y = 0; y < th && Port_Hash64 != NULL; y += bh) {
++                        for (x = 0; x < tw; x += bw) {
++                            own = (own ^ Port_Hash64(Gs_BlockPtr(tbp, tbw ? tbw : 1, psm, x, y), 256)) * 0x100000001B3ull;
++                        }
++                    }
++                    if (bits <= 8) {
++                        own ^= (uint64_t)clut_hash(cbp, cpsm, bits == 8 ? 256 : 16) << 1;
++                    }
++                    if (seen[sl].gen == gen && seen[sl].tbp == tbp) {
++                        n++;
++                        if (seen[sl].own != own && bad++ < 5) {
++                            fprintf(stderr, "texture block ids: key %08X at %u psm %02X %ux%u: blocks changed under the same ids\n", gen, tbp, psm, tw, th);
++                        }
++                        if ((n & 4095) == 0) {
++                            fprintf(stderr, "texture block ids: %u keys checked, %u differed\n", n, bad);
++                        }
++                    }
++                    seen[sl].gen = gen;
++                    seen[sl].tbp = tbp;
++                    seen[sl].own = own;
++                }
++            } else {
++                for (i = 0; i <= pages; i++) {
++                    gen = (gen ^ Gs_PageHash(tbp / 32 + i)) * 16777619u + i;
++                }
++                if (bits <= 8) {
++                    gen = (gen ^ clut_hash(cbp, cpsm, bits == 8 ? 256 : 16)) * 16777619u;
++                }
++                gen &= 0x7FFFFFFFu; /* (the pages' hash and the blocks' ids are keys of two kinds) */
+             }
+             memo[slot].vramGen = gGsVramGen + 1;
+             memo[slot].tbp = tbp;

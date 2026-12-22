@@ -1,0 +1,128 @@
+WiiU-PORT-LAB: bt4 wiiu: word copies and compares in line on the vertex programs' draw path
+26.52 / 26.48 against 26.39 pictures/s.
+
+--- a/port/src/gs/gs_draw.c
++++ b/port/src/gs/gs_draw.c
+@@ -2485,6 +2485,34 @@
+     gRsDsFull++;
+     return ok;
+ }
++/* WiiU-PORT-LAB: word copies and compares in line (the build has -fno-builtin: memcpy, memset and memcmp are calls,
++   and on the vertex programs' ~3800 draws a list they were ~5 % of the render thread) */
++static inline void words_copy(void *d, const void *src, unsigned bytes) {
++    uint32_t *o = (uint32_t *)d;
++    const uint32_t *i = (const uint32_t *)src;
++    unsigned k;
++    for (k = 0; k < bytes / 4; k++) {
++        o[k] = i[k];
++    }
++}
++static inline int words_equal(const void *a, const void *b, unsigned bytes) {
++    const uint32_t *x = (const uint32_t *)a, *y = (const uint32_t *)b;
++    unsigned k;
++    for (k = 0; k < bytes / 4; k++) {
++        if (x[k] != y[k]) {
++            return 0;
++        }
++    }
++    return 1;
++}
++static inline void words_zero(void *d, unsigned bytes) {
++    uint32_t *o = (uint32_t *)d;
++    unsigned k;
++    for (k = 0; k < bytes / 4; k++) {
++        o[k] = 0;
++    }
++}
++
+ /* WiiU-PORT-LAB: BT4_DS_PAGES (on unless =0). The memo's answer depends on GS memory only through the texture (and
+    its palette) texture_get finds for it: kept across writes to other pages (the game uploads textures between its
+    models' draws, and every upload made each next draw work its state out again). The sum of the generations of
+@@ -2546,7 +2574,7 @@
+                 fprintf(stderr, "draw_state memo: %u reuses checked, %u differed\n", hits, bad);
+             }
+         }
+-        *d = m->d;
++        words_copy(d, &m->d, sizeof(*d));
+         *us = m->us;
+         *vs = m->vs;
+         sWholeFrame = m->whole;
+@@ -3246,8 +3274,8 @@
+     u.pivotB[0] = us;
+     u.pivotB[1] = vs;
+     memcpy(u.screen, &consts[0], 64);
+-    u.misc[0] = (float)(gGs.xyoffset[ctx] & 0xFFFF) / 16.0f;
+-    u.misc[1] = (float)((gGs.xyoffset[ctx] >> 32) & 0xFFFF) / 16.0f;
++    u.misc[0] = (float)(uint32_t)(gGs.xyoffset[ctx] & 0xFFFF) / 16.0f;
++    u.misc[1] = (float)(uint32_t)((gGs.xyoffset[ctx] >> 32) & 0xFFFF) / 16.0f;
+     u.misc[2] = ((gGs.zbuf[ctx] >> 24) & 15) == 0 ? 4294967295.0f : ((gGs.zbuf[ctx] >> 24) & 15) == 1 ? 16777215.0f : 65535.0f;
+     if (depth_frac()) { u.misc[2] = -u.misc[2]; }
+     d.vu = 3;
+@@ -3284,7 +3312,7 @@
+     gsTargets[d.target].gen = gGsPageGen[gsTargets[d.target].fbp & 511];
+     u.target[0] = lowres_now(d.target) ? (float)SCALE : 1.0f; /* (a work buffer at the PS2's resolution: target_lowres) */
+     last = gsDrawCount ? &gsDraws[gsDrawCount - 1] : NULL;
+-    if (last != NULL && same_state(last, &d) && memcmp(&gsVuUni[last->uniform], &u, VU0_UNIFORM_BYTES) == 0) {
++    if (last != NULL && same_state(last, &d) && words_equal(&gsVuUni[last->uniform], &u, VU0_UNIFORM_BYTES)) {
+         last->count += d.count;
+         return;
+     }
+@@ -3315,10 +3343,10 @@
+         return;
+     }
+     date_snapshot(&d);
+-    memset(&u, 0, sizeof(u));
+-    memcpy(u.screen, &consts[0], 64);
+-    u.misc[0] = (float)(gGs.xyoffset[ctx] & 0xFFFF) / 16.0f;
+-    u.misc[1] = (float)((gGs.xyoffset[ctx] >> 32) & 0xFFFF) / 16.0f;
++    words_zero(&u, sizeof(u));
++    words_copy(u.screen, &consts[0], 64);
++    u.misc[0] = (float)(uint32_t)(gGs.xyoffset[ctx] & 0xFFFF) / 16.0f;
++    u.misc[1] = (float)(uint32_t)((gGs.xyoffset[ctx] >> 32) & 0xFFFF) / 16.0f;
+     u.misc[2] = ((gGs.zbuf[ctx] >> 24) & 15) == 0 ? 4294967295.0f : ((gGs.zbuf[ctx] >> 24) & 15) == 1 ? 16777215.0f : 65535.0f;
+     if (depth_frac()) { u.misc[2] = -u.misc[2]; }
+     d.vu = 2;
+@@ -3355,7 +3383,7 @@
+     gsTargets[d.target].gen = gGsPageGen[gsTargets[d.target].fbp & 511];
+     u.target[0] = lowres_now(d.target) ? (float)SCALE : 1.0f; /* (a work buffer at the PS2's resolution: target_lowres) */
+     last = gsDrawCount ? &gsDraws[gsDrawCount - 1] : NULL;
+-    if (last != NULL && same_state(last, &d) && memcmp(&gsVuUni[last->uniform], &u, VU0_UNIFORM_BYTES) == 0) {
++    if (last != NULL && same_state(last, &d) && words_equal(&gsVuUni[last->uniform], &u, VU0_UNIFORM_BYTES)) {
+         last->count += d.count;
+         return;
+     }
+@@ -3411,8 +3439,8 @@
+     u.light[0] = consts[40]; u.light[1] = consts[44]; u.light[2] = consts[48]; u.light[3] = consts[52];
+     copy_words(u.color0, &consts[88], 4);
+     copy_words(u.color1, &consts[92], 4);
+-    u.misc[0] = (float)(gGs.xyoffset[ctx] & 0xFFFF) / 16.0f;
+-    u.misc[1] = (float)((gGs.xyoffset[ctx] >> 32) & 0xFFFF) / 16.0f;
++    u.misc[0] = (float)(uint32_t)(gGs.xyoffset[ctx] & 0xFFFF) / 16.0f;
++    u.misc[1] = (float)(uint32_t)((gGs.xyoffset[ctx] >> 32) & 0xFFFF) / 16.0f;
+     u.misc[2] = ((gGs.zbuf[ctx] >> 24) & 15) == 0 ? 4294967295.0f : ((gGs.zbuf[ctx] >> 24) & 15) == 1 ? 16777215.0f : 65535.0f;
+     if (depth_frac()) { u.misc[2] = -u.misc[2]; }
+     u.misc[3] = (float)layer;
+@@ -3458,7 +3486,7 @@
+     gsTargets[d.target].gen = gGsPageGen[gsTargets[d.target].fbp & 511];
+     u.target[0] = lowres_now(d.target) ? (float)SCALE : 1.0f; /* (a work buffer at the PS2's resolution: target_lowres) */
+     last = gsDrawCount ? &gsDraws[gsDrawCount - 1] : NULL;
+-    if (last != NULL && same_state(last, &d) && memcmp(&gsVuUni[last->uniform], &u, VU0_UNIFORM_BYTES) == 0) {
++    if (last != NULL && same_state(last, &d) && words_equal(&gsVuUni[last->uniform], &u, VU0_UNIFORM_BYTES)) {
+         last->count += d.count;
+         return;
+     }
+--- a/port/src/gs/gs_vu1.c
++++ b/port/src/gs/gs_vu1.c
+@@ -290,7 +290,11 @@
+     int k;
+     for (k = 0; k < n; k++) {
+         if (!VU_NO_PICTURE && e[k].hdr != 0) {
+-            memcpy(&vu.mem[(vu.tops & 0x3FF) * 16], e[k].data, e[k].hdr * 16u);
++            uint32_t *o = (uint32_t *)&vu.mem[(vu.tops & 0x3FF) * 16], w; /* (in line: memcpy is a call in this build) */
++            const uint32_t *i = (const uint32_t *)e[k].data;
++            for (w = 0; w < e[k].hdr * 4u; w++) {
++                o[w] = i[w];
++            }
+         }
+         gVuPoolBase = e[k].pool;
+         GsVu1_Call(-1);

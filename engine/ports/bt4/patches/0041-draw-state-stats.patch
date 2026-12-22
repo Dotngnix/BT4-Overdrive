@@ -1,0 +1,49 @@
+WiiU-PORT-LAB: BT4_RENDER_STATS: draw_state's calls and the ones worked out in full, with their time
+
+--- a/port/src/gs/gs_draw.c
++++ b/port/src/gs/gs_draw.c
+@@ -2114,8 +2114,18 @@
+     }
+ }
+ 
++unsigned gRsDsCalls, gRsDsFull; /* (BT4_RENDER_STATS: draw_state's calls, those not answered from the memo) */
++uint64_t gRsDsFullNs;
++static int draw_state_full_timed(int ctx, int topo, int sprite, int vu, GsDraw *d, float *us, float *vs) {
++    uint64_t t0 = gpu_now();
++    int ok = draw_state_full(ctx, topo, sprite, vu, d, us, vs);
++    gRsDsFullNs += gpu_now() - t0;
++    gRsDsFull++;
++    return ok;
++}
+ static int draw_state(int ctx, int topo, int sprite, int vu, GsDraw *d, float *us, float *vs) {
+     static int mode = -1;
++    gRsDsCalls++;
+     uint64_t r[11], diff;
+     DsMemo *m;
+     int ok, i;
+@@ -2155,7 +2165,7 @@
+         sWholeFrame = m->whole;
+         return 1;
+     }
+-    ok = draw_state_full(ctx, topo, sprite, vu, d, us, vs);
++    ok = draw_state_full_timed(ctx, topo, sprite, vu, d, us, vs);
+     if (!ok) {
+         ds_forget();
+         return 0;
+--- a/port/src/gs/gs_core.c
++++ b/port/src/gs/gs_core.c
+@@ -2246,6 +2246,14 @@
+                                     gRsTexCalls / 60, gRsTexRehash / 60, (unsigned)(gRsTexRehashNs / 60000), gRsTexMade / 60,
+                                     (unsigned)(gRsTexMadeNs / 60000), (unsigned)(gRsTexPackNs / 60000));
+                             gRsTexCalls = gRsTexRehash = gRsTexMade = 0;
++                            {
++                                extern unsigned gRsDsCalls, gRsDsFull;
++                                extern uint64_t gRsDsFullNs;
++                                fprintf(stderr, "render stats: draw state a list: %u asked, %u worked out (%u us)\n", gRsDsCalls / 60, gRsDsFull / 60,
++                                        (unsigned)(gRsDsFullNs / 60000));
++                                gRsDsCalls = gRsDsFull = 0;
++                                gRsDsFullNs = 0;
++                            }
+                             gRsTexRehashNs = gRsTexMadeNs = gRsTexPackNs = 0;
+                         }
+                         {

@@ -1,0 +1,130 @@
+WiiU-PORT-LAB: Lists whose picture is not drawn: plain VU unpacks noted, each quadword's last value written at the end (BT4_VU_LAZY=0 off, =2 checks)
+
+--- a/port/src/gs/gs_vu1.c
++++ b/port/src/gs/gs_vu1.c
+@@ -40,8 +40,77 @@
+     uint32_t top, tops, base, ofst, dbf, itop, itops, mode, mask, cl, wl, row[4], col[4];
+ } vu;
+ 
++/* WiiU-PORT-LAB: in a list whose picture is not drawn (GS_NO_PICTURE: a tick left out, a re-run), no vertex
++   program runs, so the vertex data unpacked into VU memory is read by nobody but the lists after it, which only see
++   what is left there at the end. The plain unpacks of such a list (four words a vector, no mask, the data where the
++   list holds it) are only noted; at the end of the list (or before anything else touches VU memory) each quadword
++   gets the last value written to it, the same memory as copying them all. On the Wii U the copies were ~5.5 ms of
++   every list's render thread time, and three ticks in four are left out in a fight there. BT4_VU_LAZY=0: off. */
++static struct { const uint8_t *src; uint16_t addr, n; } sLazy[4096];
++static uint32_t sLazyN;
++
++void GsVu1_LazyFlush(void) {
++    uint32_t done[1024 / 32], left = 1024, k, i;
++    if (sLazyN == 0) {
++        return;
++    }
++    static int check = -1;
++    static uint8_t want[0x4000];
++    if (check < 0) {
++        check = getenv("BT4_VU_LAZY") != NULL && atoi(getenv("BT4_VU_LAZY")) == 2;
++    }
++    if (check) { /* BT4_VU_LAZY=2: every flush compared with the unpacks done one after the other (err.txt) */
++        memcpy(want, vu.mem, sizeof want);
++        for (i = 0; i < sLazyN; i++) {
++            for (k = 0; k < sLazy[i].n; k++) {
++                memcpy(&want[((sLazy[i].addr + k) & 0x3FF) * 16], sLazy[i].src + k * 16, 16);
++            }
++        }
++    }
++    memset(done, 0, sizeof done);
++    for (i = sLazyN; i-- > 0 && left != 0;) { /* (the newest first: a quadword already given keeps its value) */
++        for (k = 0; k < sLazy[i].n; k++) {
++            uint32_t q = (sLazy[i].addr + k) & 0x3FF;
++            if (!(done[q >> 5] >> (q & 31) & 1)) {
++                done[q >> 5] |= 1u << (q & 31);
++                memcpy(&vu.mem[q * 16], sLazy[i].src + k * 16, 16);
++                left--;
++            }
++        }
++    }
++    if (check) {
++        static unsigned flushes, bad;
++        bad += memcmp(want, vu.mem, sizeof want) != 0;
++        if ((++flushes & 1023) == 0 || (bad != 0 && bad < 10 && memcmp(want, vu.mem, sizeof want) != 0)) {
++            fprintf(stderr, "vu1 lazy unpacks check: %u flushes, %u differed\n", flushes, bad);
++        }
++    }
++    sLazyN = 0;
++}
++
++/* 1: noted (the data must stay where it is until the end of the list); 0: the caller unpacks it now */
++int GsVu1_UnpackLazy(uint32_t cmd, uint32_t num, uint32_t imm, const uint32_t *data) {
++    static int on = -1;
++    uint32_t n = num ? num : 256;
++    if (on < 0) {
++        on = getenv("BT4_VU_LAZY") == NULL || atoi(getenv("BT4_VU_LAZY")) != 0;
++    }
++    if (!on || !GS_NO_PICTURE || (cmd & 0x1F) != 0x0C || vu.mode != 0 || (vu.cl ? vu.cl : 1) != (vu.wl ? vu.wl : 1)) {
++        return 0;
++    }
++    if (sLazyN == sizeof sLazy / sizeof sLazy[0]) {
++        GsVu1_LazyFlush();
++    }
++    sLazy[sLazyN].src = (const uint8_t *)data;
++    sLazy[sLazyN].addr = (uint16_t)(((imm & 0x3FF) + ((imm >> 15) & 1 ? vu.tops : 0)) & 0x3FF);
++    sLazy[sLazyN].n = (uint16_t)n;
++    sLazyN++;
++    return 1;
++}
++
+ /* See Gs_StateKeep (gs_core.c): the vertex unit's memory and loaded programs, kept (0) or brought back (1). */
+ void GsVu1_StateKeep(int restore) {
++    GsVu1_LazyFlush();
+     static unsigned char *kept;
+     if (!restore) {
+         if (kept == NULL) {
+@@ -106,6 +175,7 @@
+     uint32_t cl = vu.cl ? vu.cl : 1, wl = vu.wl ? vu.wl : 1, cyc = 0, bitpos = 0, k, c;
+     const uint8_t *src = (const uint8_t *)data;
+ 
++    GsVu1_LazyFlush(); /* (the noted unpacks before this one) */
+     /* The usual case by far (every vertex of every model): no mask, no row arithmetic, consecutive vectors. The
+        same result as the general loop below, one tight loop per format. */
+     if (!masked && vu.mode == 0 && cl == wl && !(vn == 3 && vl == 3) && vn != 0 && vl != 3) {
+@@ -670,6 +740,9 @@
+ 
+ /* MSCAL / MSCALF (addr = instruction address) or MSCNT (addr < 0: continue where the last run stopped). */
+ void GsVu1_Call(int addr) {
++    if (!GS_NO_PICTURE) {
++        GsVu1_LazyFlush();
++    }
+     vu.top = vu.tops;
+     vu.itop = vu.itops;
+     if (vu.dbf) {
+@@ -788,6 +861,7 @@
+ }
+ 
+ void GsVu1_FrameEnd(void) {
++    GsVu1_LazyFlush(); /* (the end of the list: the data it points at is not kept) */
+     int k, i;
+ 
+     if (getenv("BT3_GS_VERBOSE") != NULL && (gGsFrame < 4 || gGsFrame % 60 == 0)) {
+--- a/port/src/gs/gs_core.c
++++ b/port/src/gs/gs_core.c
+@@ -1884,7 +1884,7 @@
+             else if (c == 0x30) { GsVu1_SetRow(b); }
+             else if (c == 0x31) { GsVu1_SetCol(b); }
+             else if (c == 0x4A) { GsVu1_Program(pend & 0xFFFF, b, need); }
+-            else { RS0(); GsVu1_Unpack(c, pn, pend & 0xFFFF, b); RS1(1); if (rs0_) { sUnpWords[c & 0x1F] += need; sUnpCount[c & 0x1F]++; sUnpNum[c & 0x1F] += pn; } }
++            else { RS0(); if (!GsVu1_UnpackLazy(c, pn, pend & 0xFFFF, b)) { GsVu1_Unpack(c, pn, pend & 0xFFFF, b); } RS1(1); if (rs0_) { sUnpWords[c & 0x1F] += need; sUnpCount[c & 0x1F]++; sUnpNum[c & 0x1F] += pn; } }
+             i += need;
+             need = 0;
+             continue;
+--- a/port/src/gs/gs_internal.h
++++ b/port/src/gs/gs_internal.h
+@@ -58,6 +58,8 @@
+ void GsVu1_Program(uint32_t addr, const uint32_t *words, uint32_t count);
+ uint32_t GsVu1_UnpackWords(uint32_t cmd, uint32_t num);
+ void GsVu1_Unpack(uint32_t cmd, uint32_t num, uint32_t imm, const uint32_t *data);
++int GsVu1_UnpackLazy(uint32_t cmd, uint32_t num, uint32_t imm, const uint32_t *data);
++void GsVu1_LazyFlush(void);
+ void GsVu1_Call(int addr);
+ void GsVu1_FrameEnd(void);
+ 

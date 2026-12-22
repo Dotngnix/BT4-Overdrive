@@ -1,0 +1,122 @@
+WiiU-PORT-LAB: BT4_RENDER_STATS=1: the render thread's time by stage, calls, draws and unpacks by format, every 60 lists
+
+--- a/port/src/gs/gs_core.c
++++ b/port/src/gs/gs_core.c
+@@ -1286,9 +1286,28 @@
+ }
+ 
+ static void transfer_data2(const uint8_t *p, uint32_t bytes);
++/* WiiU-PORT-LAB: BT4_RENDER_STATS=1: the render thread's time by stage, every 60 lists, in microseconds a list:
++   0 the vertex programs (GsVu1_Call: the shader versions' draws included), 1 VIF unpacks, 2 image transfers into GS
++   memory (hashing, deferring), 3 the end of the frame (the back end's replay to the GPU, present), 4 the whole list. */
++static uint64_t sRst[5];
++static uint32_t sRsCalls, sRsGif, sRsDraws; /* (BT4_RENDER_STATS: vertex program calls, GIF packets) */
++static uint32_t sUnpWords[32], sUnpCount[32], sUnpNum[32]; /* (BT4_RENDER_STATS: unpacks by format, c & 0x1F: vn vl and the mask bit) */
++static int rstat_on(void) {
++    static int on = -1;
++    if (on < 0) {
++        on = getenv("BT4_RENDER_STATS") != NULL && atoi(getenv("BT4_RENDER_STATS")) != 0;
++    }
++    return on;
++}
++#define RS0() uint64_t rs0_ = rstat_on() ? now_ns() : 0
++#define RS1(k) do { if (rs0_ != 0) { sRst[k] += now_ns() - rs0_; } } while (0)
+ static void transfer_data(const uint8_t *p, uint32_t bytes) {
+     DT0();
+-    transfer_data2(p, bytes);
++    {
++        RS0();
++        transfer_data2(p, bytes);
++        RS1(2);
++    }
+     DT1(0);
+ }
+ 
+@@ -1799,6 +1818,7 @@
+                 break; /* misaligned run: drop it */
+             }
+             sStat[2] += qwc;
++            sRsGif += rstat_on();
+             Gs_Gif((const uint8_t *)&w[i], qwc);
+             i += qwc * 4;
+             direct -= qwc;
+@@ -1813,7 +1833,7 @@
+             else if (c == 0x30) { GsVu1_SetRow(b); }
+             else if (c == 0x31) { GsVu1_SetCol(b); }
+             else if (c == 0x4A) { GsVu1_Program(pend & 0xFFFF, b, need); }
+-            else { GsVu1_Unpack(c, pn, pend & 0xFFFF, b); }
++            else { RS0(); GsVu1_Unpack(c, pn, pend & 0xFFFF, b); RS1(1); if (rs0_) { sUnpWords[c & 0x1F] += need; sUnpCount[c & 0x1F]++; sUnpNum[c & 0x1F] += pn; } }
+             i += need;
+             need = 0;
+             continue;
+@@ -1832,7 +1852,7 @@
+                     else if (c == 0x30) { GsVu1_SetRow(buf); }
+                     else if (c == 0x31) { GsVu1_SetCol(buf); }
+                     else if (c == 0x4A) { GsVu1_Program(pend & 0xFFFF, buf, need); }
+-                    else { GsVu1_Unpack(c, pn, pend & 0xFFFF, buf); }
++                    else { RS0(); GsVu1_Unpack(c, pn, pend & 0xFFFF, buf); RS1(1); if (rs0_) { sUnpWords[c & 0x1F] += need; sUnpCount[c & 0x1F]++; sUnpNum[c & 0x1F] += pn; } }
+                 }
+                 need = have = 0;
+             }
+@@ -1856,7 +1876,7 @@
+         case 0x14: case 0x15: case 0x17: { /* (BT3_DRAW_LOG: the time in vertex programs, their draws in it) */
+             extern uint64_t gDrawVuNs;
+             uint64_t t0 = draw_timed() ? now_ns() : 0;
+-            GsVu1_Call(cmd == 0x17 ? -1 : (int)imm);
++            { RS0(); GsVu1_Call(cmd == 0x17 ? -1 : (int)imm); RS1(0); if (rs0_) { sRsCalls++; } }
+             if (t0 != 0) {
+                 gDrawVuNs += now_ns() - t0;
+             }
+@@ -2145,7 +2165,37 @@
+             }
+             {
+                 uint64_t r0 = stat_on() ? now_ns() : 0;
++                RS0();
+                 run_frozen();
++                RS1(4);
++                if (rs0_ != 0) {
++                    static unsigned lists;
++                    if (++lists == 60) {
++                        unsigned t = (unsigned)(sRst[4] / 60000), a = (unsigned)(sRst[0] / 60000), u = (unsigned)(sRst[1] / 60000);
++                        unsigned x = (unsigned)(sRst[2] / 60000), f = (unsigned)(sRst[3] / 60000);
++                        fprintf(stderr, "render stats (us a list): whole %u = vertex programs %u + unpacks %u + image transfers %u + frame end %u + the rest (list walk, GIF) %u; "
++                                "%u vertex program calls, %u GIF runs, %u draws recorded a list\n",
++                                t, a, u, x, f, t - a - u - x - f, sRsCalls / 60, sRsGif / 60, sRsDraws / 60);
++                        sRsCalls = sRsGif = sRsDraws = 0;
++                        memset(sRst, 0, sizeof sRst);
++                        {
++                            static const char *const fmt[16] = {"S-32", "S-16", "S-8", "?", "V2-32", "V2-16", "V2-8", "?", "V3-32", "V3-16", "V3-8", "?", "V4-32", "V4-16", "V4-8", "V4-5"};
++                            char line[600];
++                            int at = snprintf(line, sizeof line, "render stats: unpacks a list:"), k;
++                            for (k = 0; k < 32 && at < (int)sizeof line - 60; k++) {
++                                if (sUnpCount[k] != 0) {
++                                    at += snprintf(line + at, sizeof line - at, " %s%s %u x %u el, %u KB;", fmt[k & 15], k & 16 ? "+mask" : "",
++                                                   sUnpCount[k] / 60, sUnpNum[k] / (sUnpCount[k] ? sUnpCount[k] : 1), sUnpWords[k] / 60 * 4 / 1024);
++                                }
++                            }
++                            fprintf(stderr, "%s\n", line);
++                            memset(sUnpWords, 0, sizeof sUnpWords);
++                            memset(sUnpCount, 0, sizeof sUnpCount);
++                            memset(sUnpNum, 0, sizeof sUnpNum);
++                        }
++                        lists = 0;
++                    }
++                }
+                 if (r0 != 0) {
+                     sStatRenderBusyNs += now_ns() - r0; /* (a diagnostic: no 64-bit atomics in the Wii U build) */
+                 }
+@@ -2773,8 +2823,14 @@
+     memset(sPix, 0, sizeof(sPix));
+     memset(sStat, 0, sizeof(sStat));
+     GsVu1_FrameEnd();
++    if (rstat_on()) {
++        extern uint32_t gsDrawCount; /* gs_draw.c */
++        sRsDraws += (uint32_t)gsDrawCount;
++    }
+     if (sGpu) {
++        RS0();
+         GsGpu_FrameEnd();
++        RS1(3);
+     }
+     screenshot();
+     if (sMissingTex != 0 && getenv("BT3_GS_VERBOSE") != NULL) {

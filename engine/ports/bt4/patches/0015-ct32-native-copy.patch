@@ -1,0 +1,23 @@
+WiiU-PORT-LAB: transfer_data: the PSMCT32 rows' 8-pixel copy through Port_Ct32Run8 when the platform has it (a weak symbol: the Wii U's native one, ports/bt4/wiiu/upload_rt.c, lfd/stfd), else the loop as before.
+Wii U, Cemu, demo fight: 27.9 -> 29.3 fps, minimum 19 -> 24.
+
+--- a/port/src/gs/gs_core.c
++++ b/port/src/gs/gs_core.c
+@@ -890,6 +890,17 @@
+                    at +0 1 | 4 5 | 8 9 | 12 13 from the first (kCol32, every row), so one address and four 8-byte
+                    copies. In a fight the game sends about 2.5 MB of textures a tick; this loop was a third of the
+                    game thread on the Wii U (BT4_PROF). */
++                {   /* WiiU-PORT-LAB: on the Wii U the same copy in native code with 8-byte loads and stores
++                       (ports/bt4/wiiu/upload_rt.c); elsewhere the loop below */
++                    extern void Port_Ct32Run8(uint32_t *vram, uint32_t base, uint32_t x, const uint16_t *in, const uint8_t *q,
++                                              uint32_t n8) __attribute__((weak));
++                    if (Port_Ct32Run8 != NULL && j + 7 < run) {
++                        uint32_t n8 = (run - j) / 8;
++                        Port_Ct32Run8(sVram, base, x, in, &p[(i + j) * 4], n8);
++                        j += n8 * 8;
++                        x += n8 * 8;
++                    }
++                }
+                 for (; j + 7 < run; j += 8, x += 8) {
+                     uint32_t *d = &sVram[(base + ((x >> 6) << 11) + in[x & 63]) & 0xFFFFF];
+                     const uint8_t *q = &p[(i + j) * 4];

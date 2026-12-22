@@ -1,0 +1,157 @@
+WiiU-PORT-LAB: bt4 wiiu: a texture-cache miss looks up the texture's own GS blocks before decoding
+BT4_TEX_RAW (on unless =0), BT4_TEX_RAW_CHECK=1 compares each hit's pixels: 1024 checked, 0 differed.
+Demo pairing 1: ~22.8 -> ~24.4 pictures/s (min 11 -> 14).
+
+--- a/port/src/gs/gs_draw.c
++++ b/port/src/gs/gs_draw.c
+@@ -327,6 +327,7 @@
+     uint64_t pixKey;         /* WiiU-PORT-LAB: its decoded pixels' hash (BT4_TEX_REUSE), 0 none */
+     uint32_t ckSum;          /* (BT4_TEX_REUSE_CHECK: a second, independent sum of those pixels) */
+     int shared;              /* (BT4_TEX_REUSE: its GPU texture is another entry's too) */
++    uint64_t rawKey;         /* WiiU-PORT-LAB: BT4_TEX_RAW: its GS blocks' hash (tex_raw_key), 0 none */
+ } Tex;
+ static uint64_t sPixKey; /* (the texture being made: its pixKey) */
+ static uint32_t sPixCk;
+@@ -1297,11 +1298,60 @@
+ unsigned gRsTexCalls, gRsTexRehash, gRsTexMade;
+ static uint64_t sRsSyncNs, sRsDecodeNs, sRsUploadNs, sRsPackNs1; /* (the texture being made: for the BT4_RENDER_STATS=2 line) */
+ uint64_t gRsTexRehashNs, gRsTexMadeNs, gRsTexPackNs;
++/* WiiU-PORT-LAB: BT4_TEX_RAW (on unless =0). The texture cache's key hashes whole GS pages, so a texture sent again
++   into a page whose other textures changed misses, and is decoded only to be found, by its pixels, the same as one
++   made before (BT4_TEX_REUSE: 89 % of the textures made in the heavy demo). On such a miss, before the texture pack
++   and the decoding, a second key: the texture's own GS blocks (as stored, each hashed whole), its palette, TEX0 and
++   TEXA whole (so its place too) and the flags of the first key. The same key, the same source: the texture made from
++   it is that one. Game art only (no menu, pack, enlarged or text art). BT4_TEX_RAW_CHECK=1: each hit is decoded all
++   the same and its pixels compared with the texture it found (err.txt). */
++static uint32_t sRawIdx[4096];
++static unsigned sRawHit, sRawCheck, sRawBad;
++static struct Tex *sRawCand; /* (BT4_TEX_RAW_CHECK: the texture a hit found) */
++static int raw_on(void) {
++    static int on = -1;
++    if (on < 0) {
++        on = getenv("BT4_TEX_RAW") == NULL || atoi(getenv("BT4_TEX_RAW")) != 0;
++        sRawCheck = getenv("BT4_TEX_RAW_CHECK") != NULL && atoi(getenv("BT4_TEX_RAW_CHECK")) != 0;
++    }
++    return on;
++}
++static uint32_t clut_hash(uint32_t cbp, uint32_t cpsm, uint32_t count);
++static uint64_t tex_raw_key(uint64_t t0, uint64_t texa, uint32_t extra, uint32_t tbp, uint32_t tbw, uint32_t psm, uint32_t tw, uint32_t th,
++                            uint32_t bits, uint32_t cbp, uint32_t cpsm) {
++    extern uint64_t Port_Hash64(const void *src, uint32_t n) __attribute__((weak));
++    uint32_t bw, bh, x, y;
++    uint64_t h;
++    switch (psm) {
++    case 0x00: case 0x01: case 0x1B: case 0x24: case 0x2C: bw = 8; bh = 8; break;
++    case 0x02: case 0x0A: bw = 16; bh = 8; break;
++    case 0x13: bw = 16; bh = 16; break;
++    case 0x14: bw = 32; bh = 16; break;
++    default: return 0;
++    }
++    if (Port_Hash64 == NULL || (tbw ? tbw : 1) * 64 < tw) { /* (a texture wider than its buffer wraps: not taken) */
++        return 0;
++    }
++    h = (t0 * 0x9E3779B97F4A7C15ull) ^ (texa * 0xC2B2AE3D27D4EB4Full) ^ extra;
++    if (bits <= 8) {
++        h ^= (uint64_t)clut_hash(cbp, cpsm, bits == 8 ? 256 : 16) << 32;
++    }
++    for (y = 0; y < th; y += bh) {
++        for (x = 0; x < tw; x += bw) {
++            const uint8_t *b = Gs_BlockPtr(tbp, tbw ? tbw : 1, psm, x, y); /* (writes what is pending there first) */
++            h = (h ^ Port_Hash64(b, 256)) * 0x100000001B3ull;
++            h ^= h >> 31;
++        }
++    }
++    return h | 1;
++}
++
+ static GsTex texture_get(int ctx, int menuHd) {
+     uint64_t t0 = gGs.tex0[ctx] & 0x1FFFFFFFFFFFFFFFull, texa = gGs.texa;
+     uint32_t tbp = t0 & 0x3FFF, tbw = (t0 >> 14) & 0x3F, psm = (t0 >> 20) & 0x3F, tw = 1u << ((t0 >> 26) & 15), th = 1u << ((t0 >> 30) & 15);
+     uint32_t cbp = (t0 >> 37) & 0x3FFF, cpsm = (t0 >> 51) & 15;
+-    uint32_t bits = (uint32_t)Gs_PsmBits(psm), gen = 0, pages, i, x, y, *px;
++    uint32_t bits = (uint32_t)Gs_PsmBits(psm), gen = 0, genPages = 0, pages, i, x, y, *px;
++    uint64_t rawKey = 0;
+     Tex *t;
+     uint64_t tex_t0;
+     TexPackImage pack;
+@@ -1390,6 +1440,7 @@
+         }
+     }
+     gRsTexCalls++;
++    genPages = gen; /* (BT4_TEX_RAW: the flags XORed in below are part of its key too) */
+     /* Font replacements follow their settings and resolution. A new label catalog also refreshes cached Battle
+        texture identities when the artwork is still on "Original". */
+     gen ^= MenuText_TexKey((int)tw, (int)th, bits <= 8, (int)tbp, (int)cbp, MenuText_RasterScale((int)ceilf(SCALE)));
+@@ -1461,6 +1512,46 @@
+     gRsTexMade++;
+     sRsSyncNs = sRsDecodeNs = sRsUploadNs = sRsPackNs1 = 0;
+     selectedFont = MenuText_WantsTexture((int)tw, (int)th, bits <= 8, (int)tbp, (int)cbp);
++    if (raw_on() && !gPortMenuMode && !menuHd && !localizedMenu && !selectedFont && !originalBootText && !xboxOptions &&
++        !Port_GameProfileMenuActive()) {
++        uint32_t slot, k;
++        rawKey = tex_raw_key(t0, texa, gen ^ genPages, tbp, tbw, psm, tw, th, bits, cbp, cpsm);
++        slot = (uint32_t)(rawKey >> 40) & 4095u;
++        for (k = 0; rawKey != 0 && k < 8; k++) {
++            uint32_t n = sRawIdx[(slot + k) & 4095u];
++            Tex *o = &sTex[n];
++            if (n < (uint32_t)gsTexCount && o->rawKey == rawKey && o->tex != 0 && o->replaced == 0 && o->pack < 0 && o->hdPending == 0 &&
++                gsTexCount < MAX_TEX) {
++                if (sRawCheck) {
++                    sRawCand = o; /* (decoded all the same: compared at the reuse look-up below) */
++                    break;
++                }
++                {   /* (as BT4_TEX_REUSE: an entry of its own for this key, the same GPU texture) */
++                    Tex *t = &sTex[gsTexCount];
++                    uint32_t h = tex_bucket(t0, texa, gen);
++                    *t = *o;
++                    t->tex0 = t0;
++                    t->texa = texa;
++                    t->gen = gen;
++                    t->bytes = 0;
++                    t->shared = o->shared = 1;
++                    t->last = o->last = gGsFrame;
++                    gsTexCount++;
++                    while (sTexBucket[h] != 0) {
++                        h = (h + 1) & (TEX_BUCKETS - 1);
++                    }
++                    sTexBucket[h] = (uint16_t)gsTexCount;
++                    sLast = t;
++                }
++                if ((++sRawHit & 1023) == 0) {
++                    fprintf(stderr, "texture raw key: %u textures found without decoding\n", sRawHit);
++                }
++                gRsTexMade--; /* (not made) */
++                gGpuTexNs += gpu_now() - tex_t0;
++                return sLast->tex;
++            }
++        }
++    }
+     /* a texture pack's replacement for this texture, if there is one (gs_texpack.c) */
+     static int dumping = -1;
+     extern char gTexPackName[64];
+@@ -1627,6 +1718,14 @@
+             uint64_t key = (Port_Hash64 != NULL ? Port_Hash64(px, rw * rh * 4) : 0) ^ ((uint64_t)rw << 48 | (uint64_t)rh << 32);
+             uint32_t k, slot = (uint32_t)(key >> 20) & 4095u;
+             key |= 1;
++            if (sRawCand != NULL) { /* (BT4_TEX_RAW_CHECK) */
++                static unsigned n;
++                sRawBad += sRawCand->pixKey != key;
++                if ((++n & 255) == 0 || (sRawBad == 1 && sRawCand->pixKey != key)) {
++                    fprintf(stderr, "texture raw key: %u checked, %u differed\n", n, sRawBad);
++                }
++                sRawCand = NULL;
++            }
+             for (k = 0; k < 8; k++) {
+                 uint32_t i = idx[(slot + k) & 4095u];
+                 Tex *o = &sTex[i];
+@@ -1716,6 +1815,10 @@
+     sLast = t;
+     t->tex0 = t0;
+     t->pixKey = sPixKey;
++    t->rawKey = (!replaced && !menuText && !sharedText && !hdPending && packWait < 0) ? rawKey : 0;
++    if (t->rawKey != 0) {
++        sRawIdx[(uint32_t)(t->rawKey >> 40) & 4095u] = (uint32_t)(t - sTex);
++    }
+     t->shared = 0;
+     t->ckSum = sPixCk;
+     t->hdKey = hdPending ? hdKey : 0;

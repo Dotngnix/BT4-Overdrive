@@ -1,0 +1,14 @@
+WiiU-PORT-LAB: gs_draw.c: the HUD placement offset starts at 0 (the Wii U's stand-in of Port_HudGetOffset does not write it)
+
+--- a/port/src/gs/gs_draw.c
++++ b/port/src/gs/gs_draw.c
+@@ -3216,7 +3216,8 @@
+     }
+     d.hud = presentation_hud() ? (uint32_t)(gsAnchor + 1) : 0;
+     if (sHudPlacement && !gPortMenuMode && gsTargets[d.target].fbp == (uint32_t)gGsMainFbp) {
+-        int x, y;
++        int x = 0, y = 0; /* (WiiU-PORT-LAB: the Wii U build has no placement UI, its stand-in returns without
++                             writing them: left uninitialised, the HUD's vertices were moved by what was on the stack) */
+         Port_HudGetOffset(sHudPlacement, &x, &y);
+         if (x || y) {
+             for (uint32_t i = d.first; i < gsVertCount; i++) {

@@ -1,0 +1,93 @@
+WiiU-PORT-LAB: draw_state remembered for consecutive vertex-program draws with the same GS state
+
+--- a/port/src/gs/gs_draw.c
++++ b/port/src/gs/gs_draw.c
+@@ -1741,7 +1741,7 @@
+            gsTargets[src].gen == gGsPageGen[gsTargets[src].fbp & 511]));
+ }
+ 
+-static int draw_state(int ctx, int topo, int sprite, int vu, GsDraw *d, float *us, float *vs) {
++static int draw_state_full(int ctx, int topo, int sprite, int vu, GsDraw *d, float *us, float *vs) {
+     uint64_t prim = gGs.prim, t0 = gGs.tex0[ctx], test = gGs.test[ctx], cl = gGs.clamp[ctx], sc = gGs.scissor[ctx];
+     int tme = (prim >> 4) & 1, src;
+     float tw = (float)(1u << ((t0 >> 26) & 15)), th = (float)(1u << ((t0 >> 30) & 15));
+@@ -1962,6 +1962,79 @@
+     return 1;
+ }
+ 
++/* WiiU-PORT-LAB: the vertex programs' draws (~4700 a frame in a heavy fight, each a strip of a model) mostly come
++   one after another with the same GS state: draw_state's answer for them is the same every time, and working it
++   out again (the texture's lookup and hash, the pipeline, the scissor) was a fifth of the Wii U's render thread.
++   Remembered here: the answer of the last full call, given again while everything it was worked out from is
++   unchanged (the registers it reads, GS memory's generation, the frame, the glow chain, the toon layer, the user's
++   effect switches). Only answers without side effects on later calls are kept (no frame buffer as texture, no TBO
++   picture); any other call (2D primitives, a refused draw) forgets it. BT4_DS_MEMO=0: off; =2: every reuse is
++   checked against a full call and differences are counted in err.txt. */
++static struct {
++    int valid, ctx, topo, vu, toon, glow, whole;
++    unsigned frame, fx;
++    uint32_t vramGen;
++    uint64_t r[11];
++    GsDraw d;
++    float us, vs;
++} sDsMemo;
++
++static int draw_state(int ctx, int topo, int sprite, int vu, GsDraw *d, float *us, float *vs) {
++    static int mode = -1;
++    uint64_t r[11];
++    int ok;
++    if (mode < 0) {
++        mode = getenv("BT4_DS_MEMO") != NULL ? atoi(getenv("BT4_DS_MEMO")) : 1;
++    }
++    if (mode == 0 || vu == 0 || sprite) {
++        sDsMemo.valid = 0;
++        return draw_state_full(ctx, topo, sprite, vu, d, us, vs);
++    }
++    r[0] = gGs.prim; r[1] = gGs.tex0[ctx]; r[2] = gGs.tex1[ctx]; r[3] = gGs.clamp[ctx]; r[4] = gGs.scissor[ctx];
++    r[5] = gGs.alpha[ctx]; r[6] = gGs.test[ctx]; r[7] = gGs.frame[ctx]; r[8] = gGs.zbuf[ctx]; r[9] = gGs.fba[ctx];
++    r[10] = gGs.texa;
++    if (sDsMemo.valid && sDsMemo.ctx == ctx && sDsMemo.topo == topo && sDsMemo.vu == vu && sDsMemo.toon == sToonWanted &&
++        sDsMemo.glow == sInGlowChain && sDsMemo.frame == gGsFrame && sDsMemo.vramGen == gGsVramGen &&
++        sDsMemo.fx == (gsFxOff ^ (unsigned)gsSharpBlur << 31) && memcmp(sDsMemo.r, r, sizeof(r)) == 0) {
++        if (mode == 2) {
++            static unsigned hits, bad;
++            GsDraw c;
++            float cu, cv;
++            int cok = draw_state_full(ctx, topo, sprite, vu, &c, &cu, &cv);
++            hits++;
++            if (!cok || memcmp(&c, &sDsMemo.d, sizeof(c)) != 0 || cu != sDsMemo.us || cv != sDsMemo.vs) {
++                bad++;
++            }
++            if ((hits & 0xFFFF) == 0) {
++                fprintf(stderr, "draw_state memo: %u reuses checked, %u differed\n", hits, bad);
++            }
++        }
++        *d = sDsMemo.d;
++        *us = sDsMemo.us;
++        *vs = sDsMemo.vs;
++        sWholeFrame = sDsMemo.whole;
++        return 1;
++    }
++    ok = draw_state_full(ctx, topo, sprite, vu, d, us, vs);
++    sDsMemo.valid = ok && !d->tex_is_target && !(((r[0] >> 4) & 1) && ((r[1] >> 20) & 0x3F) == TBO_PSM);
++    if (sDsMemo.valid) {
++        sDsMemo.ctx = ctx;
++        sDsMemo.topo = topo;
++        sDsMemo.vu = vu;
++        sDsMemo.toon = sToonWanted;
++        sDsMemo.glow = sInGlowChain;
++        sDsMemo.frame = gGsFrame;
++        sDsMemo.vramGen = gGsVramGen;
++        sDsMemo.fx = gsFxOff ^ (unsigned)gsSharpBlur << 31;
++        memcpy(sDsMemo.r, r, sizeof(r));
++        sDsMemo.d = *d;
++        sDsMemo.us = *us;
++        sDsMemo.vs = *vs;
++        sDsMemo.whole = sWholeFrame;
++    }
++    return ok;
++}
++
+ #define GS_Z_LEAD 2.0 /* depth steps: see put() */
+ /* BT3_DEPTH_FRAC=1: depth as before the whole-number rule (fractions kept, nothing rounded), to compare. */
+ static int depth_frac(void) {

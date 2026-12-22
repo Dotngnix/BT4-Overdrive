@@ -1,0 +1,120 @@
+WiiU-PORT-LAB: bt4 wiiu: an upload identical to the pending one at its place is passed over; the raw texture key leaves the 16-bit formats out
+BT4_TEX_NOOP (on unless =0): ~40 uploads (40-85 KB) a list. Gs_BlockPtr has no 16-bit block order, so CT16 textures are not given a raw key.
+
+--- a/port/src/gs/gs_core.c
++++ b/port/src/gs/gs_core.c
+@@ -84,7 +84,7 @@
+ typedef struct GsMasks { uint32_t mask[GS_PEND_PAGES], whole[GS_PEND_PAGES], live[GS_PEND_PAGES]; } GsMasks;
+ /* (blocks: written; written whole; written and not yet written whole by a later pending upload. Apart from the
+    records, which move down the list as earlier ones go: ~1.5 KB each, that move was 4 % of the console's frame) */
+-typedef struct GsPend { uint32_t dbp, dbw, dpsm, tx, ty, tw, th, first, last, id, serial, born, bytes; GsBlob *blob; GsMasks *m; const uint8_t *src; uint64_t h; int resolved; } GsPend;
++typedef struct GsPend { uint32_t dbp, dbw, dpsm, tx, ty, tw, th, first, last, id, serial, born, bytes; GsBlob *blob; GsMasks *m; const uint8_t *src; uint64_t h; int resolved, hknown; } GsPend;
+ /* (BT4_RENDER_STATS: bytes of deferred uploads in drawn / undrawn lists, and of them dropped whole within the same list) */
+ static uint32_t sListNo;
+ static uint64_t sHashB[2], sHashDropB[2], sResB[2], sResDropB[2]; /* (and of the lazy ones: hashed, hashed then dropped) */
+@@ -127,6 +127,7 @@
+     }
+     return -1;
+ }
++static uint32_t sNoopN, sNoopB; /* (BT4_TEX_NOOP: uploads passed over, and their bytes) */
+ static uint32_t sDst[8]; /* BT4_DEFER_STATS: deferred, new data, applied by a read, by an upload over it, by a full list, by all, dropped, bytes written */
+ static const char *sDstWhy;
+ static uint64_t sDtk[6]; /* BT4_DEFER_STATS ticks: uploads, page hashes, pending reads, writes, the hash of uploads, dead checks */
+@@ -1716,7 +1717,7 @@
+         uint64_t h = 0;
+         GsBlob *b;
+         GsPend *r;
+-        int k, lazy = sListWalk && lazyhash_on() != 0;
++        int k, lazy = sListWalk && lazyhash_on() != 0, hKnown = 0;
+         if (!lazy || lazyhash_on() == 2) {
+             DT0();
+             h = upload_hash(p, full);
+@@ -1727,6 +1728,59 @@
+             memset(sOwner, 0, sizeof(sOwner));
+             sSerial = 0;
+         }
++        {   /* WiiU-PORT-LAB: BT4_TEX_NOOP (on unless =0). The game sends many textures again to where they already are
++               (it cycles them through the same GS memory, ~2 MB a frame in a fight). An upload of exactly the place and
++               shape of a pending one with the same data (its hash: taken, or found in the prehash of core 0), which is
++               still what every block of that one holds, changes nothing: it is passed over. The pages' generations
++               then stay, so the textures there and the draw state's memo stay valid instead of being worked out
++               again for the same result. */
++            static int noop = -1;
++            uint64_t hk = h;
++            int known = !lazy || lazyhash_on() == 2;
++            if (noop < 0) {
++                noop = getenv("BT4_TEX_NOOP") == NULL || atoi(getenv("BT4_TEX_NOOP")) != 0;
++            }
++            if (noop && !known) {
++                known = prehash_find(p, full, &hk);
++            }
++            if (noop && known) {
++                for (k = 0; k < sPendN; k++) {
++                    GsPend *e = &sPend[k];
++                    uint64_t eh;
++                    uint32_t pg, m, own = 1;
++                    if (!(e->dbp == dbp && e->dbw == dbw && e->dpsm == dpsm && e->tx == gs.tx && e->ty == gs.ty && e->tw == gs.tw &&
++                          e->th == gs.th && e->bytes == full)) {
++                        continue;
++                    }
++                    if (e->blob != NULL) {
++                        eh = e->blob->hash;
++                    } else if (e->hknown) {
++                        eh = e->h;
++                    } else {
++                        break;
++                    }
++                    if (eh != hk) {
++                        break;
++                    }
++                    for (pg = e->first; pg <= e->last && own; pg++) {
++                        for (m = e->m->mask[pg - e->first]; m != 0 && own; m &= m - 1) {
++                            own = sOwner[(pg * 32 + (uint32_t)__builtin_ctz(m)) & 0x3FFF] == e->serial;
++                        }
++                    }
++                    if (own) {
++                        sNoopN++;
++                        sNoopB += full;
++                        gs.tpos = gs.tw * gs.th; /* (the transfer done) */
++                        return;
++                    }
++                    break;
++                }
++            }
++            if (known) {
++                h = hk;
++                hKnown = 1;
++            }
++        }
+         b = lazy ? NULL : blob_get(p, full, h);
+         if (lazy || b != NULL) {
+             /* an earlier pending upload of exactly this place and shape is overwritten whole: dropped */
+@@ -1795,6 +1849,7 @@
+             r->bytes = full;
+             r->src = p;
+             r->h = h;
++            r->hknown = hKnown;
+             r->resolved = 0;
+             sHashB[GS_NO_PICTURE ? 1 : 0] += full;
+             if (b != NULL) {
+@@ -4574,6 +4629,8 @@
+         if (cc_check()) {
+             fprintf(stderr, "; check: %u differed\n", sCcCheckBad);
+         }
++        fprintf(stderr, "texture uploads passed over (BT4_TEX_NOOP): %u (%u KB) a list\n", sNoopN / 60, sNoopB / 60 / 1024);
++        sNoopN = sNoopB = 0;
+         if (nocopy_on()) {
+             fprintf(stderr, "chain cache: %u chains (%u KB) a list not copied at the hand-over\n", sFzNoCopy / 60, sFzNoCopyQw / 60 / 64);
+             sFzNoCopy = sFzNoCopyQw = 0;
+--- a/port/src/gs/gs_draw.c
++++ b/port/src/gs/gs_draw.c
+@@ -1324,8 +1324,7 @@
+     uint64_t h;
+     switch (psm) {
+     case 0x00: case 0x01: case 0x1B: case 0x24: case 0x2C: bw = 8; bh = 8; break;
+-    case 0x02: case 0x0A: bw = 16; bh = 8; break;
+-    case 0x13: bw = 16; bh = 16; break;
++    case 0x13: bw = 16; bh = 16; break; /* (16-bit formats: Gs_BlockPtr has not their block order: not taken) */
+     case 0x14: bw = 32; bh = 16; break;
+     default: return 0;
+     }

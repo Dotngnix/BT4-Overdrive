@@ -1,0 +1,61 @@
+WiiU-PORT-LAB: bt4 wiiu: 256-entry 32-bit palettes keyed by their blocks' ids, or hashed as stored
+BT4_TEX_BLOCKID_CHECK=1: 65536 keys checked, 0 differed. 26.39 / 26.39 pictures/s (min 14-16).
+
+--- a/port/src/gs/gs_draw.c
++++ b/port/src/gs/gs_draw.c
+@@ -486,6 +486,7 @@
+    written again. The page hashes are too coarse here: a page holds up to 32 palettes, and the game rewrites some
+    of them every frame (lit palettes, the fighters' palettes painted for the see-through pass), which made every
+    texture with a palette in the same page count as new and be decoded again, hundreds per frame on some stages. */
++extern uint64_t Port_Hash64(const void *src, uint32_t n) __attribute__((weak));
+ static uint32_t clut_hash(uint32_t cbp, uint32_t cpsm, uint32_t count) {
+     static struct { uint32_t key, gen0, gen1, hash; } memo[1024];
+     uint32_t key = cbp << 5 | cpsm << 1 | (count == 256), slot = (key * 2654435761u) >> 22, h = 2166136261u, i;
+@@ -496,7 +497,18 @@
+     }
+     /* Match the decoder's CLUT coordinates. PSMT4 uses two rows of eight,
+        not the first row of a sixteen-column PSMT8 palette. */
+-    if (cpsm == 0x00) { /* WiiU-PORT-LAB: a row at a time (Gs_VramReadRow: the same values; per entry it was ~2.5 % of
++    if (cpsm == 0x00 && count == 256 && Port_Hash64 != NULL) {
++        /* WiiU-PORT-LAB: a 256-entry 32-bit palette is four whole blocks (16 x 16 pixels): hashed as stored, not
++           read back pixel by pixel (Gs_VramReadRow was ~3 % of the render thread's drawn lists) */
++        uint64_t q = 0xCBF29CE484222325ull;
++        uint32_t bx, by;
++        for (by = 0; by < 16; by += 8) {
++            for (bx = 0; bx < 16; bx += 8) {
++                q = (q ^ Port_Hash64(Gs_BlockPtr(cbp, 1, 0x00, bx, by), 256)) * 0x100000001B3ull;
++            }
++        }
++        h = (uint32_t)(q ^ q >> 32);
++    } else if (cpsm == 0x00) { /* WiiU-PORT-LAB: a row at a time (Gs_VramReadRow: the same values; per entry it was ~2.5 % of
+                            the render thread in the console's drawn lists) */
+         uint32_t row[16], w = count == 16 ? 8 : 16, y, x;
+         for (y = 0; y < count / w; y++) {
+@@ -1383,8 +1395,25 @@
+             h ^= h >> 29;
+         }
+     }
+-    if (bits <= 8) { /* (the palette by its content: palettes are small uploads, mostly in part of a block) */
+-        h = (h ^ ((uint64_t)clut_hash(cbp, cpsm, bits == 8 ? 256 : 16) << 7 | cpsm)) * 0x100000001B3ull;
++    if (bits <= 8) { /* (the palette by its blocks' ids when it fills them, else by its content: small palettes are
++                        small uploads, in part of a block) */
++        uint64_t c = 0;
++        if (bits == 8 && cpsm == 0x00) {
++            uint32_t bx, by;
++            c = 0x84222325CBF29CE4ull;
++            for (by = 0; by < 16 && c != 0; by += 8) {
++                for (bx = 0; bx < 16 && c != 0; bx += 8) {
++                    uint64_t v = gGsBlkId[Gs_BlockNum(cbp, 1, 0x00, bx, by)];
++                    c = v == 0 ? 0 : (c ^ v) * 0x100000001B3ull;
++                }
++            }
++        }
++        if (c == 0) {
++            c = (uint64_t)clut_hash(cbp, cpsm, bits == 8 ? 256 : 16) << 7 | cpsm;
++        } else {
++            c ^= 0x5555555555555555ull; /* (a key of the other kind than the content's) */
++        }
++        h = (h ^ c) * 0x100000001B3ull;
+         h ^= h >> 29;
+     }
+     return (uint32_t)(h ^ h >> 32) | 0x80000000u;

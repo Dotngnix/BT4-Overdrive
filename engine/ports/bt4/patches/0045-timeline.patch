@@ -1,0 +1,230 @@
+WiiU-PORT-LAB: BT4_TIMELINE: both threads' events for 3 s (phases, waits, render jobs); render stats count lazily hashed upload bytes
+
+--- a/port/src/gs/gs_core.c
++++ b/port/src/gs/gs_core.c
+@@ -79,10 +79,10 @@
+ typedef struct GsMasks { uint32_t mask[GS_PEND_PAGES], whole[GS_PEND_PAGES], live[GS_PEND_PAGES]; } GsMasks;
+ /* (blocks: written; written whole; written and not yet written whole by a later pending upload. Apart from the
+    records, which move down the list as earlier ones go: ~1.5 KB each, that move was 4 % of the console's frame) */
+-typedef struct GsPend { uint32_t dbp, dbw, dpsm, tx, ty, tw, th, first, last, id, serial, born, bytes; GsBlob *blob; GsMasks *m; const uint8_t *src; uint64_t h; } GsPend;
++typedef struct GsPend { uint32_t dbp, dbw, dpsm, tx, ty, tw, th, first, last, id, serial, born, bytes; GsBlob *blob; GsMasks *m; const uint8_t *src; uint64_t h; int resolved; } GsPend;
+ /* (BT4_RENDER_STATS: bytes of deferred uploads in drawn / undrawn lists, and of them dropped whole within the same list) */
+ static uint32_t sListNo;
+-static uint64_t sHashB[2], sHashDropB[2];
++static uint64_t sHashB[2], sHashDropB[2], sResB[2], sResDropB[2]; /* (and of the lazy ones: hashed, hashed then dropped) */
+ #define GS_PEND_MAX 256
+ #define GS_BLOBS 4096
+ static GsPend sPend[GS_PEND_MAX];
+@@ -1374,8 +1374,11 @@
+ 
+ static void pend_drop(int k) { /* (the record only: its data's reference goes too) */
+     uint32_t i, m;
+-    if (sPend[k].born == sListNo) {
++    if (sPend[k].born == sListNo && !sPendApplying) {
+         sHashDropB[GS_NO_PICTURE ? 1 : 0] += sPend[k].bytes;
++        if (sPend[k].resolved) {
++            sResDropB[GS_NO_PICTURE ? 1 : 0] += sPend[k].bytes;
++        }
+     }
+     for (i = sPend[k].first; i <= sPend[k].last; i++) {
+         sPendCnt[i & 511]--;
+@@ -1643,6 +1646,8 @@
+     r->blob = b;
+     b->refs++;
+     r->id = pend_id(r, h);
++    r->resolved = 1;
++    sResB[GS_NO_PICTURE ? 1 : 0] += r->bytes;
+     sLazyN--;
+     return 0;
+ }
+@@ -1780,6 +1785,7 @@
+             r->bytes = full;
+             r->src = p;
+             r->h = h;
++            r->resolved = 0;
+             sHashB[GS_NO_PICTURE ? 1 : 0] += full;
+             if (b != NULL) {
+                 r->id = pend_id(r, h);
+@@ -2244,6 +2250,63 @@
+     }
+ }
+ 
++/* WiiU-PORT-LAB: BT4_TIMELINE=<s>: from <s> seconds after the first event, 3 seconds of both threads' events with
++   their times (the fight's phases, the game's waits for the render thread, the render thread's jobs), written to the
++   log once ("tl <us> <id> <arg>"). For seeing who waits for whom; ids: 0..12 Port_Phase, 20/21 GsSyncPath wait,
++   22/23 a register write's job, 24/25 a GIF job, 26 a list handed over (arg: job), 27/28 Gs_RenderListWait,
++   29/33 render_wait, 30 the render thread takes a job (arg: job), 31 a list walked (arg: 1 not drawn), 32 job done. */
++static struct { uint32_t t; uint16_t id, arg; } sTl[16384];
++static volatile uint32_t sTlN;
++static uint64_t sTlT0, sTlFrom;
++static volatile int sTlState; /* 0 not asked or not started, 1 waiting for its start, 2 recording, 3 to be written, 4 done */
++void Port_TL(int id, int arg) {
++    uint64_t t;
++    uint32_t k;
++    if (sTlState == 0) {
++        const char *e = getenv("BT4_TIMELINE");
++        if (e == NULL || atoi(e) <= 0) {
++            sTlState = 4;
++            return;
++        }
++        sTlFrom = now_ns() + (uint64_t)atoi(e) * 1000000000ull;
++        sTlState = 1;
++    }
++    if (sTlState != 1 && sTlState != 2) {
++        return;
++    }
++    t = now_ns();
++    if (sTlState == 1) {
++        if (t < sTlFrom) {
++            return;
++        }
++        sTlT0 = t;
++        sTlState = 2;
++    }
++    if (t - sTlT0 > 3000000000ull) {
++        sTlState = 3;
++        return;
++    }
++    k = __atomic_fetch_add(&sTlN, 1, __ATOMIC_RELAXED);
++    if (k >= sizeof sTl / sizeof sTl[0]) {
++        sTlState = 3;
++        return;
++    }
++    sTl[k].t = (uint32_t)((t - sTlT0) / 1000);
++    sTl[k].id = (uint16_t)id;
++    sTl[k].arg = (uint16_t)arg;
++}
++static void tl_write(void) { /* (the game's thread, at the end of a fight frame) */
++    uint32_t k, n;
++    if (sTlState != 3) {
++        return;
++    }
++    sTlState = 4;
++    n = sTlN < sizeof sTl / sizeof sTl[0] ? sTlN : sizeof sTl / sizeof sTl[0];
++    for (k = 0; k < n; k++) {
++        fprintf(stderr, "tl %u %u %u\n", sTl[k].t, sTl[k].id, sTl[k].arg);
++    }
++}
++
+ static void *render_thread(void *arg) {
+     extern void PortInput_Pump(void); /* gs_input.c */
+     /* WiiU-PORT-LAB: wiiu/gx2_rt.c: the thread waits for a list, nothing of the GPU's in hand (an exit or HOME need
+@@ -2296,6 +2359,7 @@
+             pthread_mutex_unlock(&sLock);
+             return NULL;
+         }
++        Port_TL(30, sJob);
+         if (sJob == 1) {
+             sInitResult = GsGpu_Init();
+         } else if (sJob == 4) {
+@@ -2351,7 +2415,11 @@
+                         fprintf(stderr, "render stats: uploads hashed (KB a list): drawn %u, of it dropped whole in the same list %u; not drawn %u, dropped %u\n",
+                                 (unsigned)(sHashB[0] / (drawnN ? drawnN : 1) >> 10), (unsigned)(sHashDropB[0] / (drawnN ? drawnN : 1) >> 10),
+                                 (unsigned)(sHashB[1] / (60 - drawnN ? 60 - drawnN : 1) >> 10), (unsigned)(sHashDropB[1] / (60 - drawnN ? 60 - drawnN : 1) >> 10));
++                        fprintf(stderr, "render stats: lazy uploads hashed (KB a list): drawn %u, then dropped unread %u; not drawn %u, dropped %u\n",
++                                (unsigned)(sResB[0] / (drawnN ? drawnN : 1) >> 10), (unsigned)(sResDropB[0] / (drawnN ? drawnN : 1) >> 10),
++                                (unsigned)(sResB[1] / (60 - drawnN ? 60 - drawnN : 1) >> 10), (unsigned)(sResDropB[1] / (60 - drawnN ? 60 - drawnN : 1) >> 10));
+                         sHashB[0] = sHashB[1] = sHashDropB[0] = sHashDropB[1] = 0;
++                        sResB[0] = sResB[1] = sResDropB[0] = sResDropB[1] = 0;
+                         sRsCalls = sRsGif = sRsDraws = 0;
+                         {
+                             extern unsigned gRsTexCalls, gRsTexRehash, gRsTexMade; /* gs_draw.c */
+@@ -2392,6 +2460,7 @@
+                     sStatRenderBusyNs += now_ns() - r0; /* (a diagnostic: no 64-bit atomics in the Wii U build) */
+                 }
+             }
++            Port_TL(31, gGsResim || gsSkipFrame);
+             pthread_mutex_lock(&sLock);
+             sListDone = 1;
+             pthread_cond_broadcast(&sDone);
+@@ -2408,6 +2477,7 @@
+             }
+             pthread_mutex_lock(&sLock);
+         }
++        Port_TL(32, sJob);
+         sJob = 0;
+         pthread_cond_broadcast(&sDone);
+     }
+@@ -2418,11 +2488,13 @@
+ static void render_wait(void) {
+     extern void GsGpu_InterpPreempt(void);
+     GsGpu_InterpPreempt();
++    Port_TL(29, sJob);
+     pthread_mutex_lock(&sLock);
+     while (sJob != 0) {
+         pthread_cond_wait(&sDone, &sLock);
+     }
+     pthread_mutex_unlock(&sLock);
++    Port_TL(33, 0);
+ }
+ 
+ /* At the program's end (atexit), from the game's thread: the list being drawn is finished, then the thread leaves
+@@ -2453,11 +2525,13 @@
+     if (!sThreaded || pthread_equal(pthread_self(), sThread)) {
+         return;
+     }
++    Port_TL(27, sJob);
+     pthread_mutex_lock(&sLock);
+     while (sJob == 2 && !sListDone) {
+         pthread_cond_wait(&sDone, &sLock);
+     }
+     pthread_mutex_unlock(&sLock);
++    Port_TL(28, 0);
+ }
+ 
+ int Gs_RenderThreaded(void) {
+@@ -2495,7 +2569,7 @@
+     if (!sThreaded || pthread_equal(pthread_self(), sThread)) return 0;
+     pthread_mutex_lock(&sLock);
+     if (!poll) { extern void GsGpu_InterpPreempt(void); GsGpu_InterpPreempt(); }
+-    if (!poll) while (sJob != 0) pthread_cond_wait(&sDone, &sLock);
++    if (!poll) { Port_TL(20, sJob); while (sJob != 0) pthread_cond_wait(&sDone, &sLock); Port_TL(21, 0); }
+     busy = sJob != 0;
+     pthread_mutex_unlock(&sLock);
+     return busy;
+@@ -2507,12 +2581,14 @@
+     if (!sThreaded) { extern void GsGpu_InterpPreempt(void); GsGpu_InterpPreempt(); }
+     if (!sThreaded || pthread_equal(pthread_self(), sThread)) return 0;
+     { extern void GsGpu_InterpPreempt(void); GsGpu_InterpPreempt(); }
++    Port_TL(22, sJob);
+     pthread_mutex_lock(&sLock);
+     while (sJob != 0) pthread_cond_wait(&sDone, &sLock);
+     sJobReg = addr; sJobRegData = data; sJob = 4;
+     pthread_cond_signal(&sWake);
+     while (sJob != 0) pthread_cond_wait(&sDone, &sLock);
+     pthread_mutex_unlock(&sLock);
++    Port_TL(23, 0);
+     return 1;
+ }
+ 
+@@ -2520,16 +2596,19 @@
+     if (!sThreaded) { extern void GsGpu_InterpPreempt(void); GsGpu_InterpPreempt(); }
+     if (!sThreaded || pthread_equal(pthread_self(), sThread)) return 0;
+     { extern void GsGpu_InterpPreempt(void); GsGpu_InterpPreempt(); }
++    Port_TL(24, sJob);
+     pthread_mutex_lock(&sLock);
+     while (sJob != 0) pthread_cond_wait(&sDone, &sLock);
+     sJobTadr = addr; sJobGifQwc = qwc; sJobGifChain = chain; sJob = 5;
+     pthread_cond_signal(&sWake);
+     while (sJob != 0) pthread_cond_wait(&sDone, &sLock);
+     pthread_mutex_unlock(&sLock);
++    Port_TL(25, 0);
+     return 1;
+ }
+ 
+ static void render_post(int job, uint32_t tadr, int tte) {
++    Port_TL(26, job);
+     pthread_mutex_lock(&sLock);
+     sJob = job;
+     sListDone = 0;
+@@ -2556,6 +2635,10 @@
+     static uint64_t t[PH_N], sum[2][PH_N - 1];
+     static unsigned n[2];
+     int i, sk;
++    Port_TL(k, gsSkipFrame != 0);
++    if (k == PH_N - 1) {
++        tl_write();
++    }
+     if (!stat_on() || k < 0 || k >= PH_N || (k > 0 && t[0] == 0)) {
+         return;
+     }

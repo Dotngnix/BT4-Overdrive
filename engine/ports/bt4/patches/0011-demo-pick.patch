@@ -1,0 +1,23 @@
+WiiU-PORT-LAB: BT3_DEMO_PICK=<0..8>: a test hook forcing the attract-demo pairing (after the game's draw, so its random numbers are unchanged); the pairing is logged.
+Used by wiiu/bench/bench.py (scenario demo7: the pairing the title screen shows).
+
+--- a/src/battle/view_b_c.c
++++ b/src/battle/view_b_c.c
+@@ -180,6 +180,17 @@
+     do {
+         pick = Rand_Range(9);
+     } while (gProgress->demoPick == pick);
++    {   /* WiiU-PORT-LAB: BT3_DEMO_PICK=<0..8> (a test hook) forces the pairing, after the draw (the game's random
++           numbers stay the same); the pairing is logged either way, for repeating a scene in benchmarks */
++        extern char *getenv(const char *);
++        extern int atoi(const char *);
++        extern int printf(const char *, ...);
++        const char *forced = getenv("BT3_DEMO_PICK");
++        if (forced != 0) {
++            pick = (s32)((unsigned)atoi(forced) % 9u);
++        }
++        printf("bt3: demo pairing %d\n", (int)pick);
++    }
+     gProgress->demoPick = pick;
+     switch (pick) {
+     case 0:

@@ -1,0 +1,143 @@
+WiiU-PORT-LAB: Wii U menus as the PC port shows them on 16:9, the settings file read again, texture dumps named for packs.
+
+plat_stub.c: BT3_FIGHT_43 / setting fights_43: a fight at 4:3 while the menus keep the chosen shape.
+gs_draw.c: BT3_MENU_SCALE=n: every menu screen at n times the resolution (the online screens' way), fights at BT3_SCALE.
+plat_settings.c: Port_SettingsReload (the Wii U reads its SD settings after the constructors).
+gs_texpack.c, gs_draw.c: BT3_TEX_DUMP files carry the texture pack name each texture would need.
+
+--- a/port/src/plat_stub.c
++++ b/port/src/plat_stub.c
+@@ -607,7 +607,23 @@
+    match resets the screen to 4:3".) */
+ PORT_HOST static int sAspectMilli = -1;
+ extern int Port_Setting(const char *name, int def); /* plat_settings.c */
++static int aspect_chosen(void);
++/* "Fights in 4:3" (setting fights_43; BT3_FIGHT_43=0/1 over it): the menus keep the shape chosen above (with their
++   widescreen layout) and a fight is drawn at the console's 4:3, in the middle with black at the sides. For a machine
++   where the wider view of a fight costs more than it has (the Wii U). (PORT_HOST: the player's setting.) */
++PORT_HOST static int sFights43 = -1;
++int Port_Fights43(void) {
++    if (sFights43 < 0) {
++        const char *env = getenv("BT3_FIGHT_43");
++        sFights43 = env != NULL && env[0] != '\0' ? atoi(env) != 0 : Port_Setting("fights_43", 0) != 0;
++    }
++    return sFights43;
++}
+ int Port_AspectMilli(void) {
++    extern int gPortMenuMode; /* headless.c */
++    return !gPortMenuMode && Port_Fights43() ? 1333 : aspect_chosen();
++}
++static int aspect_chosen(void) {
+     if (sAspectMilli < 0) {
+         int a = 0, b = 0, w = 0, h = 0;
+         sAspectMilli = Port_Setting("aspect_milli", 1333); /* the saved choice; the variables below win */
+--- a/port/src/gs/gs_draw.c
++++ b/port/src/gs/gs_draw.c
+@@ -1302,7 +1302,11 @@
+     tex_t0 = gpu_now();
+     selectedFont = MenuText_WantsTexture((int)tw, (int)th, bits <= 8, (int)tbp, (int)cbp);
+     /* a texture pack's replacement for this texture, if there is one (gs_texpack.c) */
+-    if (sTexPackOn && TexPack_Count() != 0) {
++    static int dumping = -1;
++    extern char gTexPackName[64];
++    if (dumping < 0) dumping = getenv("BT3_TEX_DUMP") != NULL;
++    gTexPackName[0] = '\0';
++    if (sTexPackOn && (TexPack_Count() != 0 || dumping)) {
+         int id = TexPack_Lookup(tbp, tbw, psm, tw, th, (uint32_t)((t0 >> 34) & 1), cbp, cpsm, &packMaxAlpha);
+         int got = id >= 0 ? TexPack_Get(id, &pack) : -1;
+         if (got > 0 && sBackend->texSlotsLeft() >= pack.levels && pack_budget_take(&pack)) {
+@@ -1437,7 +1441,9 @@
+             static unsigned n;
+             char name[600];
+             FILE *df;
+-            snprintf(name, sizeof(name), "%s/tex_%05u_f%06u_%ux%u.rgba", getenv("BT3_TEX_DUMP"), n++, gGsFrame, (unsigned)rw, (unsigned)rh);
++            extern char gTexPackName[64]; /* gs_texpack.c: the texture pack's name for it, when it has one */
++            snprintf(name, sizeof(name), "%s/tex_%05u_f%06u_%ux%u%s%s.rgba", getenv("BT3_TEX_DUMP"), n++, gGsFrame, (unsigned)rw, (unsigned)rh,
++                     gTexPackName[0] ? "_" : "", gTexPackName);
+             df = fopen(name, "wb");
+             if (df != NULL) {
+                 fwrite(px, 1, (size_t)rw * rh * 4, df);
+@@ -3054,10 +3060,16 @@
+        The normal attachment table is reused, with a bounded 3x maximum override.
+        Restore the exact chosen gameplay scale before a battle/selector begins. */
+     extern int Port_UpdateMenuScreen(void);
+-    int online = gPortMenuMode && Port_UpdateMenuScreen() == 52;
+-    int uiScale = 2, wh = 0;
++    /* BT3_MENU_SCALE=<n> (the Wii U's default): every menu screen, not only the online ones, is drawn at n times
++       the console's resolution, the fights at the chosen scale (the same way back as from the online screens). */
++    static float menuScale = -1;
++    if (menuScale < 0) menuScale = getenv("BT3_MENU_SCALE") != NULL ? (float)atof(getenv("BT3_MENU_SCALE")) : 0;
++    int online = gPortMenuMode && (Port_UpdateMenuScreen() == 52 || menuScale > 0);
++    float uiScale = 2;
++    int wh = 0;
+     if (sWindow) SDL_GetWindowSizeInPixels(sWindow, NULL, &wh);
+     if (wh > 896) uiScale = 3;
++    if (menuScale > 0) uiScale = menuScale > 3 ? 3 : menuScale;
+     if (online && sOnlineQualityScale < 0)
+         sOnlineQualityScale = gsPendingScale ? gsPendingScale : gsScale;
+     if (sOnlineQualityScale >= 0) {
+--- a/port/src/gs/gs_texpack.c
++++ b/port/src/gs/gs_texpack.c
+@@ -268,14 +268,20 @@
+     return id >= 0 && (uint32_t)id < sCount ? sEntries[id].path : NULL;
+ }
+ 
++char gTexPackName[64]; /* the last lookup's pack name, with BT3_TEX_DUMP (gs_texpack.h) */
+ int TexPack_Lookup(uint32_t tbp, uint32_t tbw, uint32_t psm, uint32_t tw, uint32_t th, uint32_t tcc, uint32_t cbp, uint32_t cpsm, uint32_t *maxAlpha) {
+     uint32_t bw, bh, x, y, i, lo = 255, hi = 0, bits, wl = 0, hl = 0;
+     XXH3_state_t st;
+     uint64_t tex;
+     int pal = psm == 0x13 || psm == 0x14;
+ 
++    static int dumpNames = -1; /* BT3_TEX_DUMP: the name a pack's file would need is given to the dump (gs_draw.c) */
+     *maxAlpha = 255;
+-    if (sCount == 0) {
++    gTexPackName[0] = '\0';
++    if (dumpNames < 0) {
++        dumpNames = getenv("BT3_TEX_DUMP") != NULL;
++    }
++    if (sCount == 0 && !dumpNames) {
+         return -1;
+     }
+     if (psm == 0x13) { bw = 16; bh = 16; }
+@@ -298,7 +304,8 @@
+     while ((1u << hl) < th) { hl++; }
+     bits = psm | wl << 6 | hl << 10 | (tcc & 1) << 14;
+     if (!pal) {
+-        return find_image(tex, 0, bits, 0);
++        if (dumpNames) snprintf(gTexPackName, sizeof(gTexPackName), "%016llx-%08x", (unsigned long long)tex, bits);
++        return sCount == 0 ? -1 : find_image(tex, 0, bits, 0);
+     }
+     if (cpsm != 0) {
+         return -1; /* 16-bit palettes are expanded with TEXA there: not seen in this game */
+@@ -318,6 +325,9 @@
+                 *maxAlpha = clut[i] >> 24;
+             }
+         }
++        if (dumpNames) snprintf(gTexPackName, sizeof(gTexPackName), "%016llx-%016llx-%08x", (unsigned long long)tex,
++                                (unsigned long long)XXH3_64bits(&clut[lo], (hi - lo + 1) * 4), bits);
++        if (sCount == 0) return -1;
+         id = find_image(tex, XXH3_64bits(&clut[lo], (hi - lo + 1) * 4), bits, 1);
+         if (id < 0) {
+             id = find_image(tex, XXH3_64bits(clut, count * 4), bits, 1);
+--- a/port/src/plat_settings.c
++++ b/port/src/plat_settings.c
+@@ -67,6 +67,18 @@
+     }
+ }
+ 
++/* Reads the file again, in place of what was read (the Wii U: a constructor asks for a setting before the SD
++   card can be read; its main() calls this once the card is there). */
++void Port_SettingsReload(void) {
++    pthread_once(&sOnce, load);
++    pthread_mutex_lock(&sLock);
++    sCount = 0;
++    sTextCount = 0;
++    sDirty = 0;
++    load();
++    pthread_mutex_unlock(&sLock);
++}
++
+ /* The saved value of a setting, or `def` when the file does not have it. */
+ int Port_Setting(const char *name, int def) {
+     int i, v = def;

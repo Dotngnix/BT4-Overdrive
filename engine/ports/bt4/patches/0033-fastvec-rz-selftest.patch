@@ -1,0 +1,76 @@
+WiiU-PORT-LAB: rounding toward zero checked once at start (Cemu ignores FPSCR's mode); BT4_RZ=0 turns it off; the mode set with mtfsfi only
+
+--- a/port/src/plat_fastvec.c
++++ b/port/src/plat_fastvec.c
+@@ -13,6 +13,8 @@
+  * port/tools/fastvec_check.c compares it with the long way.
+  */
+ #include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
+ #include <string.h>
+ 
+ typedef struct Lane { double v; } Lane;
+@@ -171,11 +173,35 @@
+ static inline float rz_mul(float a, float b) { float x; __asm__("fmuls %0,%1,%2" : "=f"(x) : "f"(a), "f"(b)); return x; }
+ static inline float rz_add(float a, float b) { float x; __asm__("fadds %0,%1,%2" : "=f"(x) : "f"(a), "f"(b)); return x; }
+ 
++/* Does this processor round toward zero when asked? 1 + (just under one unit of its last place) is 1 that way, the
++   next number up to nearest; if not, the double way. BT4_RZ=0: the double way, without touching FPSCR at all: in
++   Cemu (2.6) a single write to it, even this test's, made the game hang a few minutes in, in Battle_Init (the same
++   build without these instructions ran on), so wiiu/run-cemu.sh sets it. On the console the products were compared
++   with the double way by the billion (BT4_FASTVEC_CHECK=1): none differed. */
++static int rz_works(void) {
++    static int works = -1;
++    if (works < 0 && getenv("BT4_RZ") != NULL && atoi(getenv("BT4_RZ")) == 0) {
++        works = 0;
++    }
++    if (works < 0) {
++        uint32_t one = 0x3F800000u, tiny = 0x33FFFFFFu, r;
++        float a, b, x;
++        __builtin_memcpy(&a, &one, 4);
++        __builtin_memcpy(&b, &tiny, 4);
++        __asm__ volatile("mtfsfi 7,1\n\tfadds %0,%1,%2\n\tmtfsfi 7,0" : "=&f"(x) : "f"(a), "f"(b) : "memory");
++        __builtin_memcpy(&r, &x, 4);
++        works = r == one;
++        {
++            fprintf(stderr, "fastvec: rounding toward zero %s (1 + 0x33FFFFFF gave %08x)\n", works ? "works" : "is IGNORED: products the double way", (unsigned)r);
++        }
++    }
++    return works;
++}
++
+ int Port_FastMtxApply(const uint32_t *r, const uint32_t *v, uint32_t *out) {
+     const float *rf = (const float *)r, *vf = (const float *)v;
+     float *of = (float *)out;
+     unsigned bad = 0, k;
+-    double saved;
+ 
+     for (k = 0; k < 4; k++) {
+         uint32_t w = v[k];
+@@ -185,11 +211,14 @@
+         uint32_t w = r[k];
+         bad |= ((w & 0x7FFFFFFFu) != 0) & (((w >> 23 & 0xFF) - 96u) > 84u);
+     }
+-    if (bad) {
++    if (bad || !rz_works()) {
+         gFastvecWide++;
+         return mtx_apply_wide(r, v, out);
+     }
+-    __asm__ volatile("mffs %0\n\tmtfsfi 7,1" : "=f"(saved) : : "memory"); /* (RN = 01: toward zero) */
++    /* (RN = 01: toward zero, then back to 00, to nearest, every thread's mode: no mffs/mtfsf of the whole register.
++       Cemu returned something in mffs that, written back by mtfsf, sent the game thread to a garbage address in
++       Battle_Init's matrix products a few minutes in) */
++    __asm__ volatile("mtfsfi 7,1" : : : "memory");
+     {
+         float vx = vf[0], vy = vf[1], vz = vf[2], vw = vf[3];
+         float o0 = rz_add(rz_add(rz_add(rz_mul(rf[0], vx), rz_mul(rf[4], vy)), rz_mul(rf[8], vz)), rz_mul(rf[12], vw));
+@@ -197,7 +226,7 @@
+         float o2 = rz_add(rz_add(rz_add(rz_mul(rf[2], vx), rz_mul(rf[6], vy)), rz_mul(rf[10], vz)), rz_mul(rf[14], vw));
+         float o3 = rz_add(rz_add(rz_add(rz_mul(rf[3], vx), rz_mul(rf[7], vy)), rz_mul(rf[11], vz)), rz_mul(rf[15], vw));
+         __asm__ volatile("" : "+f"(o0), "+f"(o1), "+f"(o2), "+f"(o3)); /* (all four done before the mode goes back) */
+-        __asm__ volatile("mtfsf 0xFF,%0" : : "f"(saved) : "memory");
++        __asm__ volatile("mtfsfi 7,0" : : : "memory");
+         if (gFastvecCheck) {
+             uint32_t w[4];
+             float c[4] = {o0, o1, o2, o3};

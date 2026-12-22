@@ -1,0 +1,187 @@
+WiiU-PORT-LAB: WiiU-PORT-LAB: the game's heaps checked block by block (BT4_HEAP_CHECK=1) and Heap_FindBlock
+never walks a broken heap; with the check on, a free of a block not found is logged and skipped; every
+file read logged. The console's game thread spun in Heap_FindBlock under Heap_Free(bank) in Common_Reload.
+
+--- a/src/sys/heap.c
++++ b/src/sys/heap.c
+@@ -102,11 +102,88 @@
+     Heap_InitFreeBlock(start, size);
+ }
+ 
++#ifdef PORT
++/* WiiU-PORT-LAB: the heaps' blocks checked one by one (BT4_HEAP_CHECK=1, env.txt): magic, size, the trailer that
++   repeats the size (logged, not a fault), the end. The first fault is logged with the block before it (whose data may have run over)
++   and the calling thread; later faults only count. The console's game thread spun in Heap_FindBlock under
++   Heap_Free(bank) in Common_Reload (a block whose size kept the walk in place). Returns 0 when a heap is broken. */
++extern char *getenv(const char *name);
++extern int atoi(const char *s);
++extern void *pthread_self(void);
++s32 Heap_CheckOn(void) {
++    static s32 on = -1;
++    if (on < 0) {
++        on = getenv("BT4_HEAP_CHECK") != NULL && atoi(getenv("BT4_HEAP_CHECK")) != 0;
++    }
++    return on;
++}
++static s32 heap_block_bad(HeapBlock *b, s32 i) {
++    return (u32)b < (u32)gHeapStart[i] || (u32)b + 0x20 > (u32)gHeapEnd[i] || b->magic != HEAP_MAGIC || b->size < 0x20 ||
++           (b->size & 3) != 0 || (u32)b + (u32)b->size > (u32)gHeapEnd[i];
++}
++s32 Heap_Check(const char *tag) {
++    static s32 faults;
++    static void *thread0;
++    void *self = pthread_self();
++    s32 i, n;
++    HeapBlock *b, *prev;
++    if (thread0 == NULL) {
++        thread0 = self;
++    } else if (self != thread0) {
++        static s32 shown;
++        if (shown++ < 10) {
++            printf("heap check: %s: called on another thread (%p, the first was %p)\n", tag, self, thread0);
++        }
++    }
++    for (i = 0; i < HEAP_COUNT; i++) {
++        prev = NULL;
++        n = 0;
++        for (b = gHeapStart[i]; b != NULL && b != gHeapEnd[i]; b = (HeapBlock *)((u8 *)b + b->size), n++) {
++            if (heap_block_bad(b, i)) {
++                if (faults++ < 4) {
++                    printf("heap check: %s: heap %d [%08x, %08x) broken at block %d, %08x: magic %08x used %d size %08x "
++                           "trailer %08x data %08x dataSize %08x\n",
++                           tag, i, (u32)gHeapStart[i], (u32)gHeapEnd[i], n, (u32)b,
++                           (u32)b >= (u32)gHeapStart[i] && (u32)b + 0x20 <= (u32)gHeapEnd[i] ? b->magic : 0,
++                           (u32)b + 0x20 <= (u32)gHeapEnd[i] ? b->used : -1, (u32)b + 0x20 <= (u32)gHeapEnd[i] ? b->size : -1,
++                           (u32)b + 0x20 <= (u32)gHeapEnd[i] && b->size >= 4 && (u32)b + (u32)b->size <= (u32)gHeapEnd[i]
++                               ? *(s32 *)((u8 *)b + b->size - 4) : -1,
++                           (u32)b + 0x20 <= (u32)gHeapEnd[i] ? b->data : 0, (u32)b + 0x20 <= (u32)gHeapEnd[i] ? b->dataSize : 0);
++                    if (prev != NULL) {
++                        printf("heap check:   the block before, %08x: used %d size %08x data %08x dataSize %08x (data ends "
++                               "%08x, the block %08x)\n", (u32)prev, prev->used, prev->size, prev->data, prev->dataSize,
++                               prev->data + prev->dataSize, (u32)prev + prev->size);
++                    }
++                    {   /* the bytes at the broken block, as the game wrote them */
++                        u32 *w = (u32 *)b;
++                        if ((u32)b >= (u32)gHeapStart[i] && (u32)b + 0x20 <= (u32)gHeapEnd[i]) {
++                            printf("heap check:   words: %08x %08x %08x %08x %08x %08x %08x %08x\n", w[0], w[1], w[2], w[3],
++                                   w[4], w[5], w[6], w[7]);
++                        }
++                    }
++                }
++                return 0;
++            }
++            prev = b;
++            if (n > 1000000) {
++                break;
++            }
++        }
++    }
++    return 1;
++}
++#endif
++
+ HeapBlock *Heap_FindBlock(u32 data) {
+     HeapBlock *found = NULL;
+     HeapBlock *block;
+     s32 i;
+ 
++#ifdef PORT
++    if (!Heap_Check("Heap_FindBlock")) { /* (a broken heap: not walked, the walk would not end) */
++        return NULL;
++    }
++#endif
+     for (i = 0; i < HEAP_COUNT; i++) {
+         for (block = gHeapStart[i]; block != NULL; block = Heap_NextBlock(block)) {
+             if (block->used == 1 && block->data == data) {
+@@ -265,8 +342,14 @@
+ }
+ 
+ void *Heap_Alloc(s32 size, u32 align, s32 fromTail, s32 heap) {
+-    HeapBlock *block = Heap_AllocBlock(size, align, fromTail, heap);
++    HeapBlock *block;
+     void *data = NULL;
++#ifdef PORT
++    if (Heap_CheckOn()) {
++        Heap_Check("Heap_Alloc");
++    }
++#endif
++    block = Heap_AllocBlock(size, align, fromTail, heap);
+ 
+     if (block != NULL) {
+         data = (void *)block->data;
+@@ -289,6 +372,12 @@
+     block = Heap_FindBlock((u32)ptr);
+ 
+     if (block == NULL) {
++#ifdef PORT
++        if (Heap_CheckOn()) { /* (the check found the heap broken, or no such block: logged, the free is skipped) */
++            printf("heap check: Heap_Free(%08x): no block; not freed\n", (u32)ptr);
++            return;
++        }
++#endif
+         Heap_ReportBadFree();
+     }
+     Heap_FreeBlock(block);
+--- a/src/sys/common.c
++++ b/src/sys/common.c
+@@ -30,15 +30,42 @@
+     CommonRes *res = gCommonRes;
+     void *bank;
+ 
++#ifdef PORT
++    extern s32 Heap_Check(const char *tag);
++    extern s32 Heap_CheckOn(void);
++    extern int printf(const char *, ...);
++    s32 check = Heap_CheckOn();
++    if (check) {
++        printf("heap check: Common_Reload: data %p %p %p sizes %d %d %d\n", res->data[0], res->data[1], res->data[2],
++               res->size[0], res->size[1], res->size[2]);
++        Heap_Check("Common_Reload: start");
++    }
++#endif
+     File_CancelRequests();
+     res->data[0] = File_RequestSized(2, res->data[0], res->size[0]);
+     res->data[1] = File_RequestSized(3, res->data[1], res->size[1]);
+     res->data[2] = File_RequestSized(4, res->data[2], res->size[2]);
+     bank = File_RequestSized(COMMON_FILE_SND_BANK, NULL, 0);
++#ifdef PORT
++    if (check) {
++        printf("heap check: Common_Reload: bank %p\n", bank);
++        Heap_Check("Common_Reload: requested");
++    }
++#endif
+     while (!File_UpdateRequests()) {
+     }
++#ifdef PORT
++    if (check) {
++        Heap_Check("Common_Reload: read");
++    }
++#endif
+     File_CancelRequests();
+     Snd_LoadBank(1, bank, 1);
++#ifdef PORT
++    if (check) {
++        Heap_Check("Common_Reload: Snd_LoadBank");
++    }
++#endif
+     Heap_Free(bank);
+ }
+ 
+--- a/port/src/plat_file.c
++++ b/port/src/plat_file.c
+@@ -243,6 +243,15 @@
+     }
+     got = Port_FileReadAt(f->rel, (long)f->posSct * SECTOR, buf, (size_t)nsct * SECTOR);
+     memset((uint8_t *)buf + got, 0, (size_t)nsct * SECTOR - got);
++    {   /* BT4_HEAP_CHECK=1: every read, and the heaps after it (WiiU-PORT-LAB: a console's heap broken at a load) */
++        extern int Heap_CheckOn(void);
++        extern int Heap_Check(const char *tag);
++        if (Heap_CheckOn()) {
++            printf("file: read %s: sectors %d..%d of %d into %p (%u bytes read)\n", f->rel, f->posSct, f->posSct + nsct,
++                   f->sizeSct, buf, (unsigned)got);
++            Heap_Check("ADXF_ReadNw");
++        }
++    }
+     f->posSct += nsct;
+     f->stat = STAT_READEND;
+     return nsct;

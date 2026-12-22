@@ -1,0 +1,307 @@
+WiiU-PORT-LAB: Two list slots (BT4_LIST_AHEAD): the game's next tick runs while a drawn list is drawn; swap packet and register writes queued in order
+
+--- a/port/src/gs/gs_core.c
++++ b/port/src/gs/gs_core.c
+@@ -2153,6 +2153,40 @@
+ static void walk_chain(uint32_t tadr, int tte, void (*block)(const uint32_t *tag, const uint32_t *data, uint32_t qwc, int tte));
+ static void freeze_block(const uint32_t *tag, const uint32_t *data, uint32_t qwc, int tte);
+ static size_t sFrozenUsed; /* (the copy of a frame's list for the render thread: freeze_block) */
++static uint32_t *sFrozen, *sFrozenRaw; /* (the copy being written: see freeze_block below) */
++static size_t sFrozenSize;
++/* WiiU-PORT-LAB: BT4_LIST_AHEAD=1: the game hands over a list while the one before is still being drawn (one list
++   pending, one running), so that a long list (a drawn picture: 45-70 ms on the Wii U) no longer stops the game's
++   next tick at sceGsSyncPath. The list is then copied whole at the hand-over (no block read where the game keeps
++   it: the game may write it while the list waits), into one of two copies: the one the render thread is not
++   reading. Everything that needs the thread idle (render_wait) still waits for both lists. BT4_AHEAD_INPLACE=1
++   keeps large blocks where the game has them: NOT safe (the game, a tick further on, rewrites the running list's
++   data: on the console lists then took up to a second). The pad read's wait for the last list (Gs_RenderListWait)
++   does not wait for a pending one, and the frame skip goes by how late the game was at the hand-over (see
++   BT4_AHEAD_BEHIND). Console, demo fight: 40.1 -> 41.9 vblanks/s, 9.1 -> 10.05 pictures/s. */
++static int sAhead = -1;
++static struct { int valid, tte, resim, behind, buf; uint32_t tadr; size_t used; } sPendList;
++/* and the register writes the game makes while lists are queued (the swap of the display buffers each tick): done
++   by the render thread after them, in order, the game not waiting (render_register). Those made after a pending
++   list come after it: sPendRegFrom. */
++static struct { int gif, fbp; uint32_t addr, qwc; uint64_t data; uint64_t pk[64]; } sPendReg[64]; /* (gif: a small GIF packet, copied, and the shown buffer then) */
++extern int gGsMainFbp; /* gs_sony.c */
++int gGsMainFbpGame = -1; /* gs_sony.c's sceGsSwapDBuff, on the game's thread; gGsMainFbp is the render thread's */
++static int sJobFbp;
++static int sPendRegN, sPendRegFrom = -1; /* (sPendRegFrom: how many of them come before the pending list; -1 all) */
++static int sRunBuf = -1;           /* the copy the render thread is reading, -1 none */
++static const uint32_t *sRunFz;     /* (and its start and length, for run_frozen) */
++static size_t sRunUsed;
++static uint32_t *sFzAl[2], *sFzRaw[2];
++static size_t sFzSize[2];
++static int sFzCur;                 /* the copy the game is writing */
++static int ahead_on(void) {
++    if (sAhead < 0) {
++        sAhead = getenv("BT4_LIST_AHEAD") != NULL && atoi(getenv("BT4_LIST_AHEAD")) != 0;
++    }
++    return sAhead;
++}
++int Gs_ListAhead(void) { return ahead_on() && sThreaded; }
+ /* WiiU-PORT-LAB: BT4_FRAME_STATS=1: where each frame's time goes, both threads, in whole microseconds (doubles do not
+    print on the Wii U build) */
+ static uint64_t sStatFreezeNs;
+@@ -2312,12 +2346,14 @@
+     /* WiiU-PORT-LAB: wiiu/gx2_rt.c: the thread waits for a list, nothing of the GPU's in hand (an exit or HOME need
+        not wait for it to reach a park point: the game may send no list meanwhile) */
+     extern void Port_RenderIdle(int idle) __attribute__((weak));
++    int chained = 0; /* (BT4_LIST_AHEAD: going on with the pending list: not idle for a moment, see gx2_rt.c park_cb) */
+     (void)arg;
+     pthread_mutex_lock(&sLock);
+     for (;;) {
+-        if (Port_RenderIdle != NULL) {
++        if (Port_RenderIdle != NULL && !chained) {
+             Port_RenderIdle(1);
+         }
++        chained = 0;
+         while (sJob == 0 && !sStopping) {
+             /* waiting for the game's next list: the window's events every millisecond (the window is this thread's) */
+             struct timespec until;
+@@ -2367,6 +2403,9 @@
+         } else if (sJob == 5) {
+             uint32_t addr = sJobTadr, qwc = sJobGifQwc;
+             int chain = sJobGifChain;
++            if (ahead_on()) {
++                gGsMainFbp = sJobFbp;
++            }
+             pthread_mutex_unlock(&sLock);
+             Port_GsGifChannel(addr, qwc, chain);
+             pthread_mutex_lock(&sLock);
+@@ -2375,6 +2414,9 @@
+             int tte = sJobTte;
+             gGsResim = sJobResim;
+             gGsListBehindUs = sJobBehind;
++            if (!ahead_on()) {
++                sRunFz = NULL;
++            }
+             pthread_mutex_unlock(&sLock);
+             {
+                 extern void GsGpu_InterpHurry(int on);
+@@ -2476,6 +2518,54 @@
+                 race_compare();
+             }
+             pthread_mutex_lock(&sLock);
++            while (sPendRegN != 0 && (sPendRegFrom != 0 || !sPendList.valid)) { /* the register writes queued after the list just drawn */
++                static uint64_t pk[64];
++                uint32_t ra = sPendReg[0].addr, qwc = sPendReg[0].qwc;
++                uint64_t rd = sPendReg[0].data;
++                int gif = sPendReg[0].gif, fbp = sPendReg[0].fbp;
++                if (gif) {
++                    memcpy(pk, sPendReg[0].pk, qwc * 16);
++                }
++                memmove(&sPendReg[0], &sPendReg[1], (size_t)(sPendRegN - 1) * sizeof(sPendReg[0]));
++                sPendRegN--;
++                if (sPendRegFrom > 0) {
++                    sPendRegFrom--;
++                }
++                pthread_mutex_unlock(&sLock);
++                if (gif) {
++                    gGsMainFbp = fbp;
++                    gGsResim = gPortResim;
++                    Gs_Gif((const uint8_t *)pk, qwc);
++                } else {
++                    reg_write(ra, rd);
++                }
++                pthread_mutex_lock(&sLock);
++            }
++            if (sJob == 2 && sPendList.valid) { /* the list handed over meanwhile: next, without going idle */
++                sPendRegFrom = -1;
++                sJobTadr = sPendList.tadr;
++                sJobTte = sPendList.tte;
++                sJobResim = sPendList.resim;
++                {   /* (how late the game is now, as the list starts: at its hand-over, a tick early, it was on time; the
++                       frame skip, gs_draw.c skip_decide, goes by this) */
++                    extern int Port_PaceBehindUs(void); /* plat_stub.c */
++                    static int when = -1; /* BT4_AHEAD_BEHIND=1: measured as it starts (more ticks left out: faster, fewer pictures) */
++                    if (when < 0) {
++                        when = getenv("BT4_AHEAD_BEHIND") != NULL && atoi(getenv("BT4_AHEAD_BEHIND")) != 0;
++                    }
++                    sJobBehind = when ? Port_PaceBehindUs() : sPendList.behind;
++                }
++                sRunBuf = sPendList.buf;
++                sRunFz = sFzAl[sPendList.buf];
++                sRunUsed = sPendList.used;
++                sPendList.valid = 0;
++                sListDone = 0;
++                pthread_cond_broadcast(&sDone);
++                Port_TL(37, sRunBuf);
++                chained = 1;
++                continue;
++            }
++            sRunBuf = -1;
+         }
+         Port_TL(32, sJob);
+         sJob = 0;
+@@ -2527,7 +2617,8 @@
+     }
+     Port_TL(27, sJob);
+     pthread_mutex_lock(&sLock);
+-    while (sJob == 2 && !sListDone) {
++    /* (BT4_LIST_AHEAD: a list is pending behind it: the overlap is the point, no wait) */
++    while (sJob == 2 && !sListDone && !(ahead_on() && sPendList.valid)) {
+         pthread_cond_wait(&sDone, &sLock);
+     }
+     pthread_mutex_unlock(&sLock);
+@@ -2569,7 +2660,7 @@
+     if (!sThreaded || pthread_equal(pthread_self(), sThread)) return 0;
+     pthread_mutex_lock(&sLock);
+     if (!poll) { extern void GsGpu_InterpPreempt(void); GsGpu_InterpPreempt(); }
+-    if (!poll) { Port_TL(20, sJob); while (sJob != 0) pthread_cond_wait(&sDone, &sLock); Port_TL(21, 0); }
++    if (!poll) { Port_TL(20, sJob); while (ahead_on() ? sPendList.valid : sJob != 0) pthread_cond_wait(&sDone, &sLock); Port_TL(21, 0); }
+     busy = sJob != 0;
+     pthread_mutex_unlock(&sLock);
+     return busy;
+@@ -2583,6 +2674,16 @@
+     { extern void GsGpu_InterpPreempt(void); GsGpu_InterpPreempt(); }
+     Port_TL(22, sJob);
+     pthread_mutex_lock(&sLock);
++    if (ahead_on() && sJob == 2 && sPendRegN < (int)(sizeof sPendReg / sizeof sPendReg[0])) {
++        /* a list is running: after it (and after the pending one, if any), without waiting */
++        Port_TL(34, sPendRegN);
++        sPendReg[sPendRegN].gif = 0;
++        sPendReg[sPendRegN].addr = addr;
++        sPendReg[sPendRegN].data = data;
++        sPendRegN++;
++        pthread_mutex_unlock(&sLock);
++        return 1;
++    }
+     while (sJob != 0) pthread_cond_wait(&sDone, &sLock);
+     sJobReg = addr; sJobRegData = data; sJob = 4;
+     pthread_cond_signal(&sWake);
+@@ -2598,7 +2699,19 @@
+     { extern void GsGpu_InterpPreempt(void); GsGpu_InterpPreempt(); }
+     Port_TL(24, sJob);
+     pthread_mutex_lock(&sLock);
++    if (ahead_on() && sJob == 2 && !chain && qwc != 0 && qwc <= 32 && sPendRegN < (int)(sizeof sPendReg / sizeof sPendReg[0])) {
++        /* a list is running: the packet (the swap's draw environment, each tick) copied and sent after it */
++        Port_TL(35, sPendRegN);
++        sPendReg[sPendRegN].gif = 1;
++        sPendReg[sPendRegN].fbp = gGsMainFbpGame;
++        sPendReg[sPendRegN].qwc = qwc;
++        memcpy(sPendReg[sPendRegN].pk, Port_Ptr(addr), qwc * 16);
++        sPendRegN++;
++        pthread_mutex_unlock(&sLock);
++        return 1;
++    }
+     while (sJob != 0) pthread_cond_wait(&sDone, &sLock);
++    sJobFbp = gGsMainFbpGame;
+     sJobTadr = addr; sJobGifQwc = qwc; sJobGifChain = chain; sJob = 5;
+     pthread_cond_signal(&sWake);
+     while (sJob != 0) pthread_cond_wait(&sDone, &sLock);
+@@ -2814,7 +2927,18 @@
+     if (sThreaded) {
+         extern void GsGpu_InterpHurry(int on); /* gs_draw.c: the next list is here: the tick's real picture at once */
+         GsGpu_InterpHurry(1);
+-        render_wait(); /* the previous list must be finished before this one starts (the PS2's sceGsSyncPath) */
++        if (ahead_on()) { /* only the pending slot must be free: the list running may go on */
++            extern void GsGpu_InterpPreempt(void);
++            GsGpu_InterpPreempt();
++            pthread_mutex_lock(&sLock);
++            while (sPendList.valid || (sJob != 0 && sJob != 2)) {
++                pthread_cond_wait(&sDone, &sLock);
++            }
++            sFzCur = sRunBuf == 0 ? 1 : 0; /* (the copy not being read) */
++            pthread_mutex_unlock(&sLock);
++        } else {
++            render_wait(); /* the previous list must be finished before this one starts (the PS2's sceGsSyncPath) */
++        }
+     } else {
+         run_chain(tadr, tte);
+     }
+@@ -2910,8 +3034,18 @@
+             race_walk(tadr, 0);
+         }
+         uint64_t f0 = stat_on() ? now_ns() : 0;
++        if (ahead_on()) {
++            sFrozen = sFzAl[sFzCur];
++            sFrozenRaw = sFzRaw[sFzCur];
++            sFrozenSize = sFzSize[sFzCur];
++        }
+         sFrozenUsed = 0;
+         walk_chain(tadr, tte, freeze_block);
++        if (ahead_on()) {
++            sFzAl[sFzCur] = sFrozen;
++            sFzRaw[sFzCur] = sFrozenRaw;
++            sFzSize[sFzCur] = sFrozenSize;
++        }
+         if (Port_DmaWait != NULL) {
+             Port_DmaWait(); /* (the copies done before the render thread reads them) */
+         }
+@@ -2928,6 +3062,27 @@
+                 n = 0, sum = 0, most = 0;
+             }
+         }
++        if (ahead_on()) {
++            extern int Port_PaceBehindUs(void); /* plat_stub.c */
++            pthread_mutex_lock(&sLock);
++            if (sJob == 2) { /* a list is running: this one waits behind it */
++                sPendList.tadr = tadr;
++                sPendList.tte = tte;
++                sPendList.resim = gPortResim;
++                sPendList.behind = Port_PaceBehindUs();
++                sPendList.buf = sFzCur;
++                sPendList.used = sFrozenUsed;
++                sPendList.valid = 1;
++                sPendRegFrom = sPendRegN;
++                Port_TL(36, sPendRegN); /* (the writes queued so far come before it) */
++                pthread_mutex_unlock(&sLock);
++                return;
++            }
++            sRunBuf = sFzCur;
++            sRunFz = sFrozen;
++            sRunUsed = sFrozenUsed;
++            pthread_mutex_unlock(&sLock);
++        }
+         render_post(2, tadr, tte);
+     }
+ }
+@@ -2948,8 +3103,6 @@
+    are drawn with: a jumping camera), so every block the list takes, its tag included, is copied on the game's
+    thread at the hand-over, and the render thread works from the copy: what it sees is what the list was at that
+    moment, as without the thread. Each block in sFrozen: qwc, tte, the tag's four words, then the data. */
+-static uint32_t *sFrozen, *sFrozenRaw;
+-static size_t sFrozenSize;
+ 
+ /* WiiU-PORT-LAB: each block is 32-byte aligned: eight words (qwc, tte, the tag's four words, the data's offset in
+    its line, 0), then the data's lines, the data at the same place in its first line as in the game's memory. So
+@@ -2965,7 +3118,7 @@
+     static uint32_t min;
+     if (min == 0) {
+         const char *e = getenv("BT4_FREEZE_MIN");
+-        min = getenv("BT4_FREEZE_ALL") != NULL && atoi(getenv("BT4_FREEZE_ALL")) != 0 ? 0xFFFFFFFFu
++        min = (getenv("BT4_FREEZE_ALL") != NULL && atoi(getenv("BT4_FREEZE_ALL")) != 0) || (ahead_on() && (getenv("BT4_AHEAD_INPLACE") == NULL || atoi(getenv("BT4_AHEAD_INPLACE")) == 0)) ? 0xFFFFFFFFu
+               : e != NULL && atoi(e) > 0 ? (uint32_t)atoi(e) : 4096u;
+     }
+     return min;
+@@ -3026,8 +3179,10 @@
+ 
+     GsGpu_ListStart();
+     sListWalk = 1;
+-    while (at < sFrozenUsed) {
+-        const uint32_t *b = sFrozen + at;
++    const uint32_t *fz = sRunFz != NULL ? sRunFz : sFrozen;
++    size_t used = sRunFz != NULL ? sRunUsed : sFrozenUsed;
++    while (at < used) {
++        const uint32_t *b = fz + at;
+         if (b[7] == 1) { /* (read where the game keeps it) */
+             chain_block(b + 2, (const uint32_t *)(uintptr_t)b[6], b[0], (int)b[1]);
+             at += 8;
+--- a/port/src/gs/gs_sony.c
++++ b/port/src/gs/gs_sony.c
+@@ -70,6 +70,13 @@
+ int sceGsSwapDBuff(void *p, int id) {
+     DBuff *db = p;
+     /* the buffer this frame is drawn into: what the renderer shows when the frame is finished */
+-    gGsMainFbp = (int)(((id & 1) ? db->draw1.frame.v : db->draw0.frame.v) & 0x1FF);
++    {   /* WiiU-PORT-LAB: with lists queued ahead (gs_core.c BT4_LIST_AHEAD) the render thread may still be drawing an
++           earlier list: the value goes to it with this packet, in order (gGsMainFbp is the render thread's) */
++        extern int gGsMainFbpGame, Gs_ListAhead(void);
++        gGsMainFbpGame = (int)(((id & 1) ? db->draw1.frame.v : db->draw0.frame.v) & 0x1FF);
++        if (!Gs_ListAhead()) {
++            gGsMainFbp = gGsMainFbpGame;
++        }
++    }
+     return sceGsPutDrawEnv((id & 1) ? db->giftag1 : db->giftag0);
+ }

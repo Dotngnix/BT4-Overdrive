@@ -1,0 +1,18 @@
+WiiU-PORT-LAB: a song with no memory for it is reported and not played instead of crashing
+
+--- a/port/src/gs/snd_adx.c
++++ b/port/src/gs/snd_adx.c
+@@ -684,7 +684,12 @@
+     fseek(fp, 0, SEEK_END);
+     size = ftell(fp);
+     fseek(fp, 0, SEEK_SET);
+-    p->file = malloc((size_t)size);
++    p->file = size > 0 ? malloc((size_t)size) : NULL;
++    if (p->file == NULL) { /* WiiU-PORT-LAB: no memory for it (the console crashed writing a song to address 0) */
++        fprintf(stderr, "bt3: no memory for the sound file %s (%ld bytes): not played\n", path, size);
++        fclose(fp);
++        return;
++    }
+     p->size = (uint32_t)fread(p->file, 1, (size_t)size, fp);
+     fclose(fp);
+     if (p->size < 0x40 || be16(p->file) != 0x8000 || p->file[4] != 3 || p->file[5] != FRAME || p->file[6] != 4 ||

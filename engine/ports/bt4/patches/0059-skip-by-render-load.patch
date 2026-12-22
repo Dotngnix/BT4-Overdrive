@@ -1,0 +1,156 @@
+WiiU-PORT-LAB: gs_draw/gs_core: a tick is left out only when the render thread is behind too (BT4_SKIP_LOAD, on); BT4_VU_PIPE_STATS list and wait counters
+
+--- a/port/src/gs/gs_core.c
++++ b/port/src/gs/gs_core.c
+@@ -2188,6 +2188,10 @@
+    BT4_AHEAD_BEHIND). Console, demo fight: 40.1 -> 41.9 vblanks/s, 9.1 -> 10.05 pictures/s. */
+ static int sAhead = -1;
+ static struct { int valid, tte, resim, behind, buf; uint32_t tadr; size_t used; } sPendList;
++/* (gs_draw.c skip_compute, BT4_SKIP_LOAD: a list is already waiting for the render thread) */
++int GsCore_RenderBehind(void) {
++    return sPendList.valid;
++}
+ /* and the register writes the game makes while lists are queued (the swap of the display buffers each tick): done
+    by the render thread after them, in order, the game not waiting (render_register). Those made after a pending
+    list come after it: sPendRegFrom. */
+@@ -2508,6 +2512,8 @@
+ static pthread_cond_t sVrCond = PTHREAD_COND_INITIALIZER;
+ static int sVrRec;           /* (the walk on core 0 is recording) */
+ static int sVpOn = -1;
++static int vr_job(void);
++static int (*const vr_job_p)(void) = vr_job;
+ typedef struct {
+     const uint32_t *fz;
+     size_t used;
+@@ -2521,7 +2527,12 @@
+     pthread_cond_broadcast(&sVrCond);
+     pthread_mutex_unlock(&sVrLock);
+ }
++static uint64_t sLsRunNs, sLsWalkNs; /* (BT4_VU_PIPE_STATS: the render thread in run_frozen; the walk on core 0 busy) */
++static uint64_t sVrWaitNs[3]; /* (BT4_VU_PIPE_STATS: time the walk waited for room, the render thread for records, the walk for a list) */
++static int sVrStats = -1;
+ static void vr_wait(volatile int *flag, int (*ready)(void)) {
++    uint64_t t0 = sVrStats > 0 ? now_ns() : 0;
++    int k = flag == &sVrWaitB ? 1 : (ready == vr_job_p ? 2 : 0);
+     *flag = 1;
+     __sync_synchronize();
+     if (!ready()) {
+@@ -2539,6 +2550,9 @@
+         pthread_mutex_unlock(&sVrLock);
+     }
+     *flag = 0;
++    if (t0) {
++        sVrWaitNs[k] += now_ns() - t0;
++    }
+ }
+ static uint32_t sVrNeed;
+ static int vr_space(void) { return VR_CAP - (sVrWr - sVrRd) >= sVrNeed; }
+@@ -2731,6 +2745,7 @@
+         }
+         __sync_synchronize();
+         j = sVpQ[sVpTaken & 7];
++        uint64_t w0 = sVrStats > 0 ? now_ns() : 0;
+         skip = GsDraw_SkipFor(j.behind);
+         r = vr_reserve(VR_RND(0));
+         vr_commit(r, VR_START, VR_RND(0), skip, j.resim);
+@@ -2755,6 +2770,9 @@
+         sVrRec = 0;
+         r = vr_reserve(VR_RND(0));
+         vr_commit(r, VR_END, VR_RND(0), 0, 0);
++        if (w0) {
++            sLsWalkNs += now_ns() - w0;
++        }
+         __sync_synchronize();
+         sVpTaken++;
+     }
+@@ -2791,15 +2809,51 @@
+     }
+ }
+ /* (the render thread, before a list: 1 when its walk is on core 0; the frame skip it decided set) */
++static unsigned sLsAll, sLsSkip, sLsResim;
++static uint64_t sLsT0;
++static void list_stats(void) { /* (BT4_VU_PIPE_STATS: lists run, left out, re-runs, each 5 s) */
++    uint64_t t = now_ns();
++    if (sLsT0 == 0) {
++        sLsT0 = t;
++    }
++    sLsAll++;
++    sLsSkip += GS_NO_PICTURE != 0;
++    sLsResim += gGsResim != 0;
++    if (t - sLsT0 >= 5000000000ull) {
++        fprintf(stderr, "lists: %u in %u ms, %u left out, %u re-runs; render thread %u ms in lists, walk on core 0 %u ms\n", sLsAll,
++                (unsigned)((t - sLsT0) / 1000000), sLsSkip, sLsResim, (unsigned)(sLsRunNs / 1000000), (unsigned)(sLsWalkNs / 1000000));
++        sLsAll = sLsSkip = sLsResim = 0;
++        sLsRunNs = sLsWalkNs = 0;
++        sLsT0 = t;
++    }
++}
+ static int vupipe_begin(void) {
+     const VrHead *h;
++    if (sVrStats < 0) {
++        sVrStats = getenv("BT4_VU_PIPE_STATS") != NULL && atoi(getenv("BT4_VU_PIPE_STATS")) != 0;
++    }
+     if (sVpOn <= 0 || sVpRun == sVpPosted) {
++        if (sVrStats > 0) {
++            list_stats();
++        }
+         return 0;
+     }
++    if (sVrStats < 0) {
++        sVrStats = getenv("BT4_VU_PIPE_STATS") != NULL && atoi(getenv("BT4_VU_PIPE_STATS")) != 0;
++    }
++    if (sVrStats > 0 && sVpRun % 200 == 0) {
++        fprintf(stderr, "vpipe: %u lists: the walk waited %u ms for room, %u ms for lists; the render thread %u ms for records; ring %u KB in use\n",
++                sVpRun, (unsigned)(sVrWaitNs[0] / 1000000), (unsigned)(sVrWaitNs[2] / 1000000), (unsigned)(sVrWaitNs[1] / 1000000),
++                (unsigned)((sVrWr - sVrRd) >> 10));
++        sVrWaitNs[0] = sVrWaitNs[1] = sVrWaitNs[2] = 0;
++    }
+     h = vr_next();
+     if (h->type == VR_START) {
+         gsSkipFrame = h->a;
+     }
++    if (sVrStats > 0) {
++        list_stats();
++    }
+     vr_done(h);
+     sVpRun++;
+     return 1;
+@@ -3178,7 +3232,13 @@
+                     gPortProfGate = sk ? 2 : 1; /* (1 a drawn list, 2 one not drawn) */
+                 }
+                 RS0();
+-                run_frozen();
++                {
++                    uint64_t q0 = sVrStats > 0 ? now_ns() : 0;
++                    run_frozen();
++                    if (q0) {
++                        sLsRunNs += now_ns() - q0;
++                    }
++                }
+                 RS1(4);
+                 if (&gPortProfGate != NULL) {
+                     gPortProfGate = 0;
+--- a/port/src/gs/gs_draw.c
++++ b/port/src/gs/gs_draw.c
+@@ -6357,6 +6357,21 @@
+     int skip = GsDraw_FrameSkip() && getenv("BT3_UNCAPPED") == NULL && getenv("BT3_SHOT") == NULL && !gPortOverlayOpen &&
+                behind > (int)(Port_BlankNs() / 1000ull) && sSkipRun < 4;
+ 
++    /* WiiU-PORT-LAB: BT4_SKIP_LOAD (on by default; 0 the rule before): a tick is left out only when the render thread is behind too (the game has
++       already handed the next list over). On the console the game is late by its own computing, never waiting for the
++       render thread, and leaving pictures out does not give that time back; drawing while the render thread keeps up
++       costs the game nothing. */
++    {
++        static int load = -1;
++        extern int GsCore_RenderBehind(void); /* gs_core.c */
++        if (load < 0) {
++            load = getenv("BT4_SKIP_LOAD") == NULL || atoi(getenv("BT4_SKIP_LOAD")) != 0;
++        }
++        if (load && skip && !GsCore_RenderBehind()) {
++            skip = 0;
++        }
++    }
++
+     /* Consume every authoritative simulation step after a local stall, but
+      * render one complete picture per five steps while catching up. This is
+      * separate from interpolation and does not reduce the chosen resolution. */

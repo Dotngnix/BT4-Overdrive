@@ -1,0 +1,104 @@
+WiiU-PORT-LAB: The render thread's copy of a frame's list: 32-byte aligned blocks, copied by DMA on the Wii U
+
+--- a/port/src/gs/gs_core.c
++++ b/port/src/gs/gs_core.c
+@@ -1974,6 +1974,9 @@
+ static void walk_chain(uint32_t tadr, int tte, void (*block)(const uint32_t *tag, const uint32_t *data, uint32_t qwc, int tte));
+ static void freeze_block(const uint32_t *tag, const uint32_t *data, uint32_t qwc, int tte);
+ static size_t sFrozenUsed; /* (the copy of a frame's list for the render thread: freeze_block) */
++extern int Port_DmaCopy(void *dst, const void *src, uint32_t span) __attribute__((weak));
++extern void Port_DmaWait(void) __attribute__((weak));
++extern void Port_DmaPrepare(void *p, uint32_t bytes) __attribute__((weak));
+ 
+ /* BT3_GS_RACE=1 (with the render thread): finds data of a frame's list that the game changes while the list is
+    being drawn. The list's blocks are hashed when the game hands the list over and again when the drawing is
+@@ -2462,6 +2465,19 @@
+         }
+         sFrozenUsed = 0;
+         walk_chain(tadr, tte, freeze_block);
++        if (Port_DmaWait != NULL) {
++            Port_DmaWait(); /* (the copies done before the render thread reads them) */
++        }
++        if (getenv("BT4_FREEZE_STATS")) {
++            static size_t most, sum;
++            static unsigned n;
++            most = sFrozenUsed > most ? sFrozenUsed : most;
++            sum += sFrozenUsed;
++            if (++n == 300) {
++                fprintf(stderr, "freeze: lists of %u KB on average, %u KB at most\n", (unsigned)(sum * 4 / n >> 10), (unsigned)(most * 4 >> 10));
++                n = 0, sum = 0, most = 0;
++            }
++        }
+         render_post(2, tadr, tte);
+     }
+ }
+@@ -2482,26 +2498,53 @@
+    are drawn with: a jumping camera), so every block the list takes, its tag included, is copied on the game's
+    thread at the hand-over, and the render thread works from the copy: what it sees is what the list was at that
+    moment, as without the thread. Each block in sFrozen: qwc, tte, the tag's four words, then the data. */
+-static uint32_t *sFrozen;
++static uint32_t *sFrozen, *sFrozenRaw;
+ static size_t sFrozenSize;
+ 
++/* WiiU-PORT-LAB: each block is 32-byte aligned: eight words (qwc, tte, the tag's four words, the data's offset in
++   its line, 0), then the data's lines, the data at the same place in its first line as in the game's memory. So
++   on the Wii U the data is copied by DMA (whole lines, wiiu/upload_rt.c Port_DmaCopy; memcpy was 60 % of the game
++   thread on the console), elsewhere by memcpy. */
++
+ static void freeze_block(const uint32_t *tag, const uint32_t *data, uint32_t qwc, int tte) {
+-    size_t need = 6 + (size_t)qwc * 4;
++    uint32_t n = qwc * 16, lead = (uint32_t)((uintptr_t)data & 31), span = (lead + n + 31) & ~31u;
++    size_t need = 8 + span / 4;
+     uint32_t *o;
+ 
+     if (sFrozenUsed + need > sFrozenSize) {
+-        size_t size = sFrozenSize ? sFrozenSize * 2 : (size_t)1 << 20;
++        size_t size = sFrozenSize ? sFrozenSize * 2 : (size_t)2 << 20;
++        uint32_t *raw, *al;
+         while (size < sFrozenUsed + need) {
+             size *= 2;
+         }
+-        sFrozen = realloc(sFrozen, size * sizeof(uint32_t));
++        raw = malloc(size * sizeof(uint32_t) + 64);
++        if (raw == NULL) {
++            abort();
++        }
++        al = (uint32_t *)(((uintptr_t)raw + 63) & ~(uintptr_t)63);
++        if (Port_DmaPrepare != NULL) {
++            Port_DmaPrepare(al, (uint32_t)(size * sizeof(uint32_t)));
++        }
++        if (sFrozenUsed != 0) {
++            if (Port_DmaWait != NULL) {
++                Port_DmaWait();
++            }
++            memcpy(al, sFrozen, sFrozenUsed * sizeof(uint32_t));
++        }
++        free(sFrozenRaw);
++        sFrozenRaw = raw;
++        sFrozen = al;
+         sFrozenSize = size;
+     }
+     o = sFrozen + sFrozenUsed;
+     o[0] = qwc;
+     o[1] = (uint32_t)tte;
+     memcpy(o + 2, tag, 16);
+-    memcpy(o + 6, data, (size_t)qwc * 16);
++    o[6] = lead;
++    o[7] = 0;
++    if (Port_DmaCopy == NULL || !Port_DmaCopy(o + 8, (const uint8_t *)data - lead, span)) {
++        memcpy((uint8_t *)(o + 8) + lead, data, n);
++    }
+     sFrozenUsed += need;
+ }
+ 
+@@ -2512,8 +2555,8 @@
+     GsGpu_ListStart();
+     while (at < sFrozenUsed) {
+         const uint32_t *b = sFrozen + at;
+-        chain_block(b + 2, b + 6, b[0], (int)b[1]);
+-        at += 6 + (size_t)b[0] * 4;
++        chain_block(b + 2, (const uint32_t *)((const uint8_t *)(b + 8) + b[6]), b[0], (int)b[1]);
++        at += 8 + (size_t)((b[6] + b[0] * 16 + 31) & ~31u) / 4;
+     }
+     chain_end();
+ }

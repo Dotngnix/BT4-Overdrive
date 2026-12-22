@@ -1,0 +1,48 @@
+diff --git a/src/battle/btl_tech_b.c b/src/battle/btl_tech_b.c
+index a27df0a..edea5cb 100644
+--- a/src/battle/btl_tech_b.c
++++ b/src/battle/btl_tech_b.c
+@@ -618,7 +618,9 @@ s32 BtlKiBlast_GetKiCostOfHit(BtlTechBHit *hit) {
+     BtlTechBChr *chr;
+     s32 kind;
+ 
+-    return BtlKiBlast_ScaleKiByAbility(chr, BtlKiBlast_GetOfHit(hit, &chr, &kind)->ki, kind);
++    BtlKiBlastData *rec = BtlKiBlast_GetOfHit(hit, &chr, &kind); /* (first: it sets chr and kind; WiiU-PORT-LAB) */
++
++    return BtlKiBlast_ScaleKiByAbility(chr, rec->ki, kind);
+ }
+ 
+ /* The same for a kind. */
+@@ -630,7 +632,9 @@ s32 BtlKiBlast_GetKiCostOf(BtlTechBChr *chr, u32 kind) {
+ f32 BtlKiBlast_GetSpeed(BtlTechBChr *chr) {
+     s32 kind;
+ 
+-    return BtlKiBlast_ScaleSpeedByAbility(chr, kind, BtlKiBlast_GetCurrent(chr, &kind)->speed * 10.0f * BTL_KMH_PER_FRAME);
++    BtlKiBlastData *rec = BtlKiBlast_GetCurrent(chr, &kind); /* (first: it sets kind; WiiU-PORT-LAB) */
++
++    return BtlKiBlast_ScaleSpeedByAbility(chr, kind, rec->speed * 10.0f * BTL_KMH_PER_FRAME);
+ }
+ 
+ /* The same for a hit record. */
+@@ -638,7 +642,9 @@ f32 BtlKiBlast_GetSpeedOfHit(BtlTechBHit *hit) {
+     BtlTechBChr *chr;
+     s32 kind;
+ 
+-    return BtlKiBlast_ScaleSpeedByAbility(chr, kind, BtlKiBlast_GetOfHit(hit, &chr, &kind)->speed * 10.0f * BTL_KMH_PER_FRAME);
++    BtlKiBlastData *rec = BtlKiBlast_GetOfHit(hit, &chr, &kind); /* (first: it sets chr and kind; WiiU-PORT-LAB) */
++
++    return BtlKiBlast_ScaleSpeedByAbility(chr, kind, rec->speed * 10.0f * BTL_KMH_PER_FRAME);
+ }
+ 
+ /* The same for a kind. */
+@@ -703,7 +709,9 @@ s32 BtlKiBlast_GetReactOfHit(BtlTechBHit *hit) {
+     BtlTechBChr *chr;
+     s32 kind;
+ 
+-    return BtlKiBlast_MapReact(chr, BtlKiBlast_GetOfHit(hit, &chr, &kind)->react, kind);
++    BtlKiBlastData *rec = BtlKiBlast_GetOfHit(hit, &chr, &kind); /* (first: it sets chr and kind; WiiU-PORT-LAB) */
++
++    return BtlKiBlast_MapReact(chr, rec->react, kind);
+ }
+ 
+ /* The same for a kind. */

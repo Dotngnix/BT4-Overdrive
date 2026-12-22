@@ -1,0 +1,95 @@
+WiiU-PORT-LAB: Port_FastMtxApply in single-precision arithmetic rounding toward zero on the Wii U
+
+--- a/port/src/plat_fastvec.c
++++ b/port/src/plat_fastvec.c
+@@ -155,7 +155,89 @@
+  * per component c: ((r0.c * v.x + r1.c * v.y) + r2.c * v.z) + r3.c * v.w      (mtx_apply of src/port/vu0_b.c)
+  * r: four rows of four singles, v: four singles, out: four singles. Returns 1 if out was written.
+  */
+-#ifndef __SSE2__
++#if defined(__PPC__) && !defined(WPL_FASTVEC_NO_RZ)
++/* WiiU-PORT-LAB: on the Wii U in the processor's single-precision arithmetic, rounding toward zero (FPSCR RN = 1):
++   an fmuls or fadds so rounded is the exact result cut at 24 bits, the PS2's own, as long as nothing leaves the
++   ordinary range. That is made sure of beforehand, in integers on the words: every operand a true zero or of
++   exponent 96..180, so a product is of exponent 65..234, a sum of four of them stays below 2^110, and a sum that
++   cancels is a multiple of 2^-85 (no subnormal). Anything else goes the way below (mtx_apply_wide). The double
++   way moved every intermediate result between floating-point and integer registers through memory, which this
++   processor makes wait (load-hit-store): Port_FastMtxApply was 9 % of the game thread on the console.
++   BT4_FASTVEC_CHECK=1 compares each one with the double way (wiiu/wiiu_main.c prints the counts). */
++static int mtx_apply_wide(const uint32_t *r, const uint32_t *v, uint32_t *out);
++unsigned gFastvecChecked, gFastvecDiffer, gFastvecWide;
++int gFastvecCheck;
++
++static inline float rz_mul(float a, float b) { float x; __asm__("fmuls %0,%1,%2" : "=f"(x) : "f"(a), "f"(b)); return x; }
++static inline float rz_add(float a, float b) { float x; __asm__("fadds %0,%1,%2" : "=f"(x) : "f"(a), "f"(b)); return x; }
++
++int Port_FastMtxApply(const uint32_t *r, const uint32_t *v, uint32_t *out) {
++    const float *rf = (const float *)r, *vf = (const float *)v;
++    float *of = (float *)out;
++    unsigned bad = 0, k;
++    double saved;
++
++    for (k = 0; k < 4; k++) {
++        uint32_t w = v[k];
++        bad |= ((w & 0x7FFFFFFFu) != 0) & (((w >> 23 & 0xFF) - 96u) > 84u);
++    }
++    for (k = 0; k < 16; k++) {
++        uint32_t w = r[k];
++        bad |= ((w & 0x7FFFFFFFu) != 0) & (((w >> 23 & 0xFF) - 96u) > 84u);
++    }
++    if (bad) {
++        gFastvecWide++;
++        return mtx_apply_wide(r, v, out);
++    }
++    __asm__ volatile("mffs %0\n\tmtfsfi 7,1" : "=f"(saved) : : "memory"); /* (RN = 01: toward zero) */
++    {
++        float vx = vf[0], vy = vf[1], vz = vf[2], vw = vf[3];
++        float o0 = rz_add(rz_add(rz_add(rz_mul(rf[0], vx), rz_mul(rf[4], vy)), rz_mul(rf[8], vz)), rz_mul(rf[12], vw));
++        float o1 = rz_add(rz_add(rz_add(rz_mul(rf[1], vx), rz_mul(rf[5], vy)), rz_mul(rf[9], vz)), rz_mul(rf[13], vw));
++        float o2 = rz_add(rz_add(rz_add(rz_mul(rf[2], vx), rz_mul(rf[6], vy)), rz_mul(rf[10], vz)), rz_mul(rf[14], vw));
++        float o3 = rz_add(rz_add(rz_add(rz_mul(rf[3], vx), rz_mul(rf[7], vy)), rz_mul(rf[11], vz)), rz_mul(rf[15], vw));
++        __asm__ volatile("" : "+f"(o0), "+f"(o1), "+f"(o2), "+f"(o3)); /* (all four done before the mode goes back) */
++        __asm__ volatile("mtfsf 0xFF,%0" : : "f"(saved) : "memory");
++        if (gFastvecCheck) {
++            uint32_t w[4];
++            float c[4] = {o0, o1, o2, o3};
++            int ok = mtx_apply_wide(r, v, w);
++            gFastvecChecked++;
++            if (ok && __builtin_memcmp(w, c, 16) != 0) {
++                gFastvecDiffer++;
++            }
++        }
++        of[0] = o0;
++        of[1] = o1;
++        of[2] = o2;
++        of[3] = o3;
++    }
++    return 1;
++}
++
++static int mtx_apply_wide(const uint32_t *r, const uint32_t *v, uint32_t *out) {
++    unsigned bad = 0;
++    double vx = wide(v[0], &bad), vy = wide(v[1], &bad), vz = wide(v[2], &bad), vw = wide(v[3], &bad);
++    double acc[4];
++    int c;
++
++    for (c = 0; c < 4; c++) {
++        double a = mul(wide(r[c], &bad), vx, &bad);
++        a = add(a, mul(wide(r[4 + c], &bad), vy, &bad), &bad);
++        a = add(a, mul(wide(r[8 + c], &bad), vz, &bad), &bad);
++        a = add(a, mul(wide(r[12 + c], &bad), vw, &bad), &bad);
++        acc[c] = a;
++    }
++    if (bad) {
++        return 0;
++    }
++    for (c = 0; c < 4; c++) {
++        float f = (float)acc[c]; /* exact: 24 bits, in range */
++        __builtin_memcpy(&out[c], &f, sizeof(f));
++    }
++    return 1;
++}
++#elif !defined(__SSE2__)
+ int Port_FastMtxApply(const uint32_t *r, const uint32_t *v, uint32_t *out) {
+     unsigned bad = 0;
+     double vx = wide(v[0], &bad), vy = wide(v[1], &bad), vz = wide(v[2], &bad), vw = wide(v[3], &bad);

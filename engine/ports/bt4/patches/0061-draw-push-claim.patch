@@ -1,0 +1,123 @@
+WiiU-PORT-LAB: gs_draw: a draw appended to the frame's list with its whole lines claimed (dcbz), not read first
+
+--- a/port/src/gs/gs_draw.c
++++ b/port/src/gs/gs_draw.c
+@@ -1828,6 +1828,19 @@
+     }
+     return slot;
+ }
++/* WiiU-PORT-LAB: a draw appended to the frame's list. The lines it fills whole are claimed first (wiiu/upload_rt.c
++   Port_CopyFresh: not read from memory before being overwritten): the plain struct copy was ~4.7 % of the render
++   thread in the console's drawn lists, nearly all of it the write misses. */
++static inline void draw_push(const GsDraw *d) {
++    extern void Port_CopyFresh(void *dst, const void *src, uint32_t n) __attribute__((weak));
++    if (Port_CopyFresh != NULL) {
++        Port_CopyFresh(&gsDraws[gsDrawCount], d, sizeof *d);
++    } else {
++        gsDraws[gsDrawCount] = *d;
++    }
++    gsDrawCount++;
++}
++
+ 
+ static int pipeline_get(int ctx, int topo, int vu, int shadow);
+ 
+@@ -1874,7 +1887,7 @@
+         return; /* the next strip of the same pass */
+     }
+     d.object=sPresentationObject;
+-    gsDraws[gsDrawCount++] = d;
++    draw_push(&d);
+ }
+ 
+ /* Recorded writes own a work buffer before GPU submission. */
+@@ -1909,7 +1922,7 @@
+                 c.native = 4;
+                 c.target = GsDraw_TargetGet(tbp / 32, 0);
+                 if (c.target >= 0 && gsDrawCount < MAX_DRAWS && !(last != NULL && last->native == 4)) {
+-                    gsDraws[gsDrawCount++] = c;
++                    draw_push(&c);
+                 }
+             }
+         }
+@@ -2318,7 +2331,7 @@
+     c.native = 5;
+     c.target = d->target;
+     if (gsDrawCount + 1 < MAX_DRAWS) {
+-        gsDraws[gsDrawCount++] = c;
++        draw_push(&c);
+     }
+ }
+ 
+@@ -2845,7 +2858,7 @@
+         last->count += d.count; /* same state as the previous primitive: one draw call */
+     } else {
+         d.object=sPresentationObject;
+-    gsDraws[gsDrawCount++] = d;
++    draw_push(&d);
+     }
+ }
+ 
+@@ -2921,7 +2934,7 @@
+     d.uniform = (int)gsVuUniCount;
+     uni_push(&u);
+     d.object=sPresentationObject;
+-    gsDraws[gsDrawCount++] = d;
++    draw_push(&d);
+ }
+ 
+ /* Vertex program 4 as a shader: one strip of stage geometry (see shaders/vu4.vert). Vertices: position, colour
+@@ -2987,7 +3000,7 @@
+     d.uniform = (int)gsVuUniCount;
+     uni_push(&u);
+     d.object=sPresentationObject;
+-    gsDraws[gsDrawCount++] = d;
++    draw_push(&d);
+ }
+ 
+ static inline void copy_words(float *d, const float *src, unsigned n) {
+@@ -3087,7 +3100,7 @@
+     d.uniform = (int)gsVuUniCount;
+     uni_push(&u);
+     d.object=sPresentationObject;
+-    gsDraws[gsDrawCount++] = d;
++    draw_push(&d);
+     /* A script mod's rim light (bt3.look): after a fighter's shading layer, in the picture itself, the same triangles
+        again (layer 6 of shaders/vu0.vert): light added along the edges of the silhouette, more on the side facing
+        the light, nothing written to depth. */
+@@ -3114,7 +3127,7 @@
+         u.light2[3] = lk->rim / 100.0f * 1.4f;
+         r.uniform = (int)gsVuUniCount;
+         uni_push(&u);
+-        gsDraws[gsDrawCount++] = r;
++        draw_push(&r);
+     }
+ }
+ 
+@@ -3172,7 +3185,7 @@
+     d.target = GsDraw_TargetGet(second ? 0x70 : 0, 1);
+     if (d.target >= 0) {
+         d.object=sPresentationObject;
+-    gsDraws[gsDrawCount++] = d;
++    draw_push(&d);
+     }
+ }
+ 
+@@ -3246,7 +3259,7 @@
+     memcpy(gsGradeLights[ls], sLights, sizeof(sLights));
+     g.src = ls;
+     sLightCount = 0;
+-    gsDraws[gsDrawCount++] = g;
++    draw_push(&g);
+     sGradeFrame = gGsFrame;
+ }
+ 
+@@ -3353,7 +3366,7 @@
+     d.scissor[2] = ((int)((sc >> 16) & 0x7FF) + 1) * SCALE - d.scissor[0];
+     d.scissor[3] = ((int)((sc >> 48) & 0x7FF) + 1) * SCALE - d.scissor[1];
+     d.object=sPresentationObject;
+-    gsDraws[gsDrawCount++] = d;
++    draw_push(&d);
+ }
+ 
+ /* A new resolution multiplier: every render target is dropped and made again at the new size when the game next

@@ -1,0 +1,14 @@
+--- a/port/src/gs/gs_draw.c
++++ b/port/src/gs/gs_draw.c
+@@ -3346,6 +3346,11 @@
+         sb = &sVulkanBackend;
+     } else if (strcmp(api, "gl") == 0 || strcmp(api, "opengl") == 0) {
+         sb = &sGlBackend;
++#ifdef __WIIU__
++    } else if (strcmp(api, "gx2") == 0) { /* WiiU-PORT-LAB: the Wii U's GPU (ports/bt4/wiiu/gs_gx2.c) */
++        extern GsBackend sGx2Backend;
++        sb = &sGx2Backend;
++#endif
+ #ifdef _WIN32
+     } else if (strcmp(api, "dx9") == 0 || strcmp(api, "direct3d9") == 0) {
+         sb = &sDirect3D12Backend; /* retired legacy request */
