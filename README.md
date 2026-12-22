@@ -8,7 +8,7 @@
 
 **Creado por dotnginx**
 
-[![Descargar](https://img.shields.io/github/v/release/Dotngnix/BT4-Overdrive?label=Descargar&style=for-the-badge&color=f5a623)](../../releases/latest)
+[![Descargar](https://img.shields.io/github/v/release/Dotngnix/BT4-Overdrive?include_prereleases&label=Descargar&style=for-the-badge&color=f5a623)](../../releases)
 [![Wii U](https://img.shields.io/badge/Wii%20U-Aroma-009ac7?style=for-the-badge)](#-qué-necesitas)
 [![Windows | Linux](https://img.shields.io/badge/Instalador-Windows%20%7C%20Linux-5c6bc0?style=for-the-badge)](#-instalación-en-5-pasos)
 
@@ -49,7 +49,7 @@ No hace falta instalar nada más: ni Python, ni 7-Zip, ni emuladores.
 
 ## 🚀 Instalación en 5 pasos
 
-**1.** Descarga el ZIP de tu sistema desde **[Releases](../../releases/latest)** y descomprímelo:
+**1.** Descarga el ZIP de tu sistema desde **[Releases](../../releases)** y descomprímelo:
 
 | Tu PC | Descarga |
 |---|---|
@@ -196,7 +196,7 @@ decompilation, by **dotnginx**. This repository contains no game data: the insta
 other tools needed) reads **your own** PS2 disc image (B14 Rev2 LATINO, SLUS-21978) and writes the files for the
 Wii U's SD card.
 
-1. Download the ZIP for your system from [Releases](../../releases/latest) and unzip it.
+1. Download the ZIP for your system from [Releases](../../releases) and unzip it.
 2. Run `bt4ov-installer` (`.exe` on Windows), pick your ISO, then your SD card.
 3. Put the card in a Wii U with Aroma and open **BT4 Overdrive**.
 
