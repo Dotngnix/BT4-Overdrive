@@ -534,6 +534,10 @@ class Build:
                     # fs:/vol/content/fonts (wiiu_main.c sets BT3_FONTS)
                     shutil.rmtree(self.out / "content/fonts", ignore_errors=True)
                     shutil.copytree(self.root / "port/third_party/fonts", self.out / "content/fonts")
+                    # the modern menus' lettering baked from those fonts (wiiu/menu_modern.inc reads it)
+                    rf = self.run([sys.executable, str(HERE / "wiiu/ui/menu_font.py"), str(self.root / "port/third_party/fonts"),
+                                   str(self.out / "content/menu_font.bin")])
+                    print((rf.stdout + rf.stderr).strip().splitlines()[-1] if (rf.stdout + rf.stderr).strip() else "menu font: ?")
                     # BT4_PACKAGE_ENV="NAME=value;NAME=value": switches carried in the package (wiiu_main.c reads
                     # fs:/vol/content/env.txt after the card's env.txt), for a console reached only over the network
                     pkg_env = [kv for kv in os.environ.get("BT4_PACKAGE_ENV", "").split(";") if "=" in kv]

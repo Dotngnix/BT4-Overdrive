@@ -1,0 +1,86 @@
+WiiU-PORT-LAB: BT4_HITCH: slow game frames and render lists in the log; the phase marks for the profiler's BT4_PROF_GATE=3
+
+--- a/port/src/gs/gs_core.c
++++ b/port/src/gs/gs_core.c
+@@ -3203,6 +3203,16 @@
+     }
+     return on;
+ }
++/* WiiU-PORT-LAB: BT4_HITCH=<ms>: each fight frame of the game's that takes longer than <ms> (its phases), and each
++   render list that does (with the textures made in it), in the log: for finding what the drops are made of. */
++static int hitch_ms(void) {
++    static int ms = -1;
++    if (ms < 0) {
++        ms = getenv("BT4_HITCH") != NULL ? atoi(getenv("BT4_HITCH")) : 0;
++        ms = ms > 0 ? ms : 0;
++    }
++    return ms;
++}
+ extern int Port_DmaCopy(void *dst, const void *src, uint32_t span) __attribute__((weak));
+ extern void Port_DmaWait(void) __attribute__((weak));
+ extern void Port_DmaPrepare(void *p, uint32_t bytes) __attribute__((weak));
+@@ -3485,7 +3495,11 @@
+             }
+             sVpThisList = vupipe_begin();
+             {
+-                uint64_t r0 = stat_on() ? now_ns() : 0;
++                uint64_t r0 = stat_on() || hitch_ms() ? now_ns() : 0;
++                extern unsigned gRsTexMade;
++                extern uint64_t gRsTexMadeNs;
++                unsigned made0 = gRsTexMade;
++                uint64_t madeNs0 = gRsTexMadeNs;
+                 int sk = GS_NO_PICTURE ? 1 : 0;
+                 extern volatile int gPortProfGate __attribute__((weak)); /* (wiiu_main.c: BT4_PROF_GATE) */
+                 sRst = sRstAll[sk];
+@@ -3573,7 +3587,13 @@
+                     }
+                 }
+                 if (r0 != 0) {
+-                    sStatRenderBusyNs += now_ns() - r0; /* (a diagnostic: no 64-bit atomics in the Wii U build) */
++                    uint64_t dt = now_ns() - r0;
++                    sStatRenderBusyNs += dt; /* (a diagnostic: no 64-bit atomics in the Wii U build) */
++                    if (hitch_ms() && dt > (uint64_t)hitch_ms() * 1000000u) {
++                        fprintf(stderr, "hitch: render list %u ms (%s), %u textures made (%u ms)\n", (unsigned)(dt / 1000000u),
++                                gGsResim || gsSkipFrame ? "not drawn" : "drawn", gRsTexMade - made0,
++                                (unsigned)((gRsTexMadeNs - madeNs0) / 1000000u));
++                    }
+                 }
+             }
+             Port_TL(31, gGsResim || gsSkipFrame);
+@@ -3826,13 +3846,35 @@
+     if (k == PH_N - 1) {
+         tl_write();
+     }
+-    if (!stat_on() || k < 0 || k >= PH_N || (k > 0 && t[0] == 0)) {
++    {   /* WiiU-PORT-LAB: for the profiler's BT4_PROF_GATE=3 (wiiu_main.c): the phase now under way and when it began
++           (microseconds; stored little-endian by this code) */
++        extern volatile uint32_t gPortPhaseNow, gPortPhaseUs;
++        gPortPhaseUs = (uint32_t)(now_ns() / 1000u);
++        gPortPhaseNow = (uint32_t)k;
++    }
++    if ((!stat_on() && !hitch_ms()) || k < 0 || k >= PH_N || (k > 0 && t[0] == 0)) {
+         return;
+     }
+     t[k] = now_ns();
+     if (k != PH_N - 1) {
+         return;
+     }
++    if (hitch_ms() && t[PH_N - 1] - t[0] > (uint64_t)hitch_ms() * 1000000u) {
++        char line[512];
++        int at = snprintf(line, sizeof line, "hitch: game frame %u ms (%s):", (unsigned)((t[PH_N - 1] - t[0]) / 1000000u),
++                          gsSkipFrame ? "left out" : "drawn");
++        for (i = 0; i < PH_N - 1 && at < (int)sizeof line - 40; i++) {
++            uint64_t d = t[i + 1] > t[i] && t[i] != 0 ? t[i + 1] - t[i] : 0;
++            if (d >= 1000000u) {
++                at += snprintf(line + at, sizeof line - at, " %s %u", name[i], (unsigned)(d / 1000000u));
++            }
++        }
++        fprintf(stderr, "%s\n", line);
++    }
++    if (!stat_on()) {
++        memset(t, 0, sizeof t);
++        return;
++    }
+     sk = gsSkipFrame != 0;
+     for (i = 0; i < PH_N - 1; i++) {
+         sum[sk][i] += t[i + 1] > t[i] && t[i] != 0 ? t[i + 1] - t[i] : 0;

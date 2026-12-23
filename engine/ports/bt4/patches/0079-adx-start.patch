@@ -1,0 +1,439 @@
+WiiU-PORT-LAB: Voice lines: the length from the header start() read (BT4_ADX_HEAD_CHECK), long files read in two parts (BT4_ADX_ASYNC, BT4_ADX_ASYNC_CHECK), stream start timing under BT4_HITCH, Battle_Update steps
+
+--- a/port/src/gs/snd_adx.c
++++ b/port/src/gs/snd_adx.c
+@@ -68,6 +68,7 @@
+ 
+ #include <math.h>
+ #include <stdint.h>
++#include <time.h>
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
+@@ -98,6 +99,9 @@
+     char path[512];         /* the file it plays */
+     uint8_t *file;          /* the whole ADX file */
+     uint32_t size, data;    /* file size; offset of the first frame */
++    volatile uint32_t loaded; /* WiiU-PORT-LAB: bytes of file read so far (the rest by the loader: load_rest) */
++    struct AdxLoad *job;    /* the loader's job while it reads the rest, else NULL */
++    int starved;            /* decode stopped at bytes not read yet (not the end) */
+     uint32_t channels, rate, total;
+     int loop;
+     uint32_t loopStart, loopEnd; /* samples */
+@@ -141,12 +145,25 @@
+ }
+ 
+ /* The length of an ADX file in vertical blanks (59.94 a second), -1 if it loops, 0 if it cannot be read. */
++static int adx_blanks_of(const char *path, const uint8_t *have, uint32_t haveBytes);
+ static int adx_blanks(const char *path) {
++    return adx_blanks_of(path, NULL, 0);
++}
++/* have: the file's first haveBytes bytes when the caller holds them already (view_start: the player start() just
++   read this file into), else NULL. The same bytes, the same answer; the file is not opened again for them. */
++static int adx_blanks_of(const char *path, const uint8_t *have, uint32_t haveBytes) {
+     uint8_t h[0x40];
+     FILE *fp;
+     size_t got;
+     uint32_t rate, total, loopStart, loopEnd;
+ 
++    if (have != NULL && haveBytes >= sizeof(h) && ((uint32_t)have[0] << 8 | have[1]) == 0x8000 &&
++        strlen(path) > 4 && strcmp(path + strlen(path) - 4, ".bin") == 0) {
++        /* (a ".bin" whose first bytes are the ADX mark: PortMa_Format would say no by its name and by its bytes) */
++        memcpy(h, have, sizeof(h));
++        got = sizeof(h);
++        goto parsed;
++    }
+     {
+         /* Not ADX at all: an mp3/wav/flac stream (snd_ma.c). An added song is played round and round, so it never
+            ends (-1); another such file lasts as long as it lasts. */
+@@ -163,6 +180,7 @@
+     }
+     got = fread(h, 1, sizeof(h), fp);
+     fclose(fp);
++parsed:
+     if (got < sizeof(h) || ((uint32_t)h[0] << 8 | h[1]) != 0x8000) {
+         return 0;
+     }
+@@ -213,7 +231,23 @@
+    (2026-10-13). What is HEARD is the player's own file, as long as it lasts. Outside a match nothing changes. */
+ static void view_start(Player *p, const char *path, int found) {
+     PortAdxView *v = &gPortAdxView[p - sPlayers];
+-    int own = found ? adx_blanks(path) : 0, blanks = own;
++    int own, blanks;
++    {   /* WiiU-PORT-LAB: the header start() read into the player, when it is this file (task 6.5: opening it again
++           here cost 30-90 ms a voice line on the console). BT4_ADX_HEAD_CHECK=1: read again as well and compared. */
++        static int check = -1;
++        const uint8_t *have = p->file != NULL && p->ma == NULL && strcmp(p->path, path) == 0 ? p->file : NULL;
++        uint32_t haveBytes = have != NULL ? __atomic_load_n(&p->loaded, __ATOMIC_ACQUIRE) : 0;
++        if (check < 0) check = getenv("BT4_ADX_HEAD_CHECK") != NULL && atoi(getenv("BT4_ADX_HEAD_CHECK")) != 0;
++        own = found ? adx_blanks_of(path, have, haveBytes) : 0;
++        if (check && found && have != NULL) {
++            static unsigned checked, differed;
++            int again = adx_blanks(path);
++            checked++;
++            differed += again != own;
++            fprintf(stderr, "adx head check: %u compared, %u differed\n", checked, differed);
++        }
++    }
++    blanks = own;
+ 
+     extern int Port_TagNetwork(void);
+     if (by_ticks() && (Port_NetActive()||Port_TagNetwork()) && disc_blanks(path) != 0) {
+@@ -361,6 +395,10 @@
+             p->total = p->pos;
+             break;
+         }
++        if (src + FRAME * p->channels > p->file + __atomic_load_n(&p->loaded, __ATOMIC_ACQUIRE)) {
++            p->starved = 1; /* (the loader has not read this far yet: nothing more this time, not the end) */
++            break;
++        }
+         for (ch = 0; ch < (int)p->channels; ch++, src += FRAME) {
+             int scale = (int)be16(src) + 1, h1 = p->hist[ch][0], h2 = p->hist[ch][1];
+             for (i = 0; i < 32; i++) {
+@@ -508,6 +546,9 @@
+         if (p - sPlayers <= 1 && gPortMusicFollows <= 0) {
+             speed = 1000;
+         }
++        if (speed != 1000 && p->job != NULL) {
++            break; /* (the time stretch reads ahead: it waits until the whole file is read) */
++        }
+         if (speed != 1000) {
+             int n = stretch_feed(p, stream, speed);
+             if (n == 0) {
+@@ -524,7 +565,12 @@
+             p->stHasTail = 0;
+             continue;
+         }
+-        int n = decode(p, buf, 16);
++        int n;
++        p->starved = 0;
++        n = decode(p, buf, 16);
++        if (n == 0 && p->starved) {
++            break; /* (the rest of the file is still being read) */
++        }
+         if (n == 0) {
+             p->stat = ADXT_STAT_PLAYEND;
+             break;
+@@ -567,6 +613,7 @@
+     }
+ }
+ 
++static int load_cancel(Player *p); /* (below, with start) */
+ static void stop(Player *p) {
+     if (getenv("BT3_SND_VERBOSE") != NULL && (p->stream != NULL || p->ma != NULL)) {
+         if (p->stream != NULL) {
+@@ -585,7 +632,9 @@
+         p->stream = NULL;
+     }
+     PortPcm_Close(p->lossless);p->lossless=NULL;
+-    free(p->file);
++    if (!load_cancel(p)) { /* (a file still being read is the loader's to free) */
++        free(p->file);
++    }
+     p->file = NULL;
+     p->stat = ADXT_STAT_STOP;
+ }
+@@ -633,6 +682,156 @@
+     return buf;
+ }
+ 
++/* WiiU-PORT-LAB: a voice line or streamed effect is read in two parts (task 6.5). start() used to read the whole
++   file on the game's thread before it went on: 65-270 ms from the SD card on the console, the heavy demo's longest
++   frames. Now it reads the first LOAD_FIRST bytes (a third of a second of sound and more) and a loader thread reads
++   the rest while it plays; decode() waits for bytes not read yet (p->loaded) rather than taking them for the end.
++   The same bytes are played. The music player (0) still reads all at once (its lossless cache is keyed by the whole
++   file). BT4_ADX_ASYNC=0: all at once as before; BT4_ADX_ASYNC_CHECK=1: each file read again whole and compared. */
++#include <pthread.h>
++#define LOAD_FIRST 24576u
++#define LOAD_PIECE 65536u
++typedef struct AdxLoad {
++    FILE *fp;
++    uint8_t *buf;
++    uint32_t size, done;
++    Player *p;              /* NULL once stop() gave the job up: the loader frees buf */
++    char path[512];
++    struct AdxLoad *next;
++} AdxLoad;
++static pthread_mutex_t sLoadLock = PTHREAD_MUTEX_INITIALIZER;
++static pthread_cond_t sLoadWake = PTHREAD_COND_INITIALIZER;
++static AdxLoad *sLoadHead, *sLoadTail;
++static int sLoadThread, sLoadMode = -1, sLoadCheck;
++static unsigned sLoadChecked, sLoadDiffer;
++
++static void *load_rest(void *arg) {
++    (void)arg;
++    for (;;) {
++        AdxLoad *j;
++        pthread_mutex_lock(&sLoadLock);
++        while (sLoadHead == NULL) {
++            pthread_cond_wait(&sLoadWake, &sLoadLock);
++        }
++        j = sLoadHead;
++        pthread_mutex_unlock(&sLoadLock);
++        for (;;) {
++            uint32_t want, got;
++            int gone;
++            pthread_mutex_lock(&sLoadLock);
++            gone = j->p == NULL;
++            pthread_mutex_unlock(&sLoadLock);
++            if (gone || j->done >= j->size) {
++                break;
++            }
++            want = j->size - j->done < LOAD_PIECE ? j->size - j->done : LOAD_PIECE;
++            got = (uint32_t)fread(j->buf + j->done, 1, want, j->fp);
++            pthread_mutex_lock(&sLoadLock);
++            j->done += got;
++            if (got < want) {
++                j->size = j->done; /* (a short file: its end is where reading stopped, as fread's count was) */
++            }
++            if (j->p != NULL) {
++                if (got < want) {
++                    j->p->size = j->size;
++                }
++                __atomic_store_n(&j->p->loaded, j->done, __ATOMIC_RELEASE);
++            }
++            pthread_mutex_unlock(&sLoadLock);
++            if (got < want) {
++                break;
++            }
++        }
++        if (sLoadCheck && j->done == j->size) {
++            FILE *again = fopen(j->path, "rb");
++            uint8_t *whole = again != NULL ? malloc(j->size ? j->size : 1) : NULL;
++            if (whole != NULL) {
++                uint32_t n = (uint32_t)fread(whole, 1, j->size, again);
++                pthread_mutex_lock(&sLoadLock);
++                sLoadChecked++;
++                sLoadDiffer += n != j->size || memcmp(whole, j->buf, j->size) != 0;
++                pthread_mutex_unlock(&sLoadLock);
++                fprintf(stderr, "adx load check: %u files read in two parts, %u differed\n", sLoadChecked, sLoadDiffer);
++            }
++            free(whole);
++            if (again != NULL) fclose(again);
++        }
++        fclose(j->fp);
++        pthread_mutex_lock(&sLoadLock);
++        sLoadHead = j->next;
++        if (sLoadHead == NULL) sLoadTail = NULL;
++        if (j->p != NULL) {
++            j->p->job = NULL;
++        } else {
++            free(j->buf);
++        }
++        pthread_mutex_unlock(&sLoadLock);
++        free(j);
++    }
++    return NULL;
++}
++
++/* 1 if p->file was set up with the start of the file and the rest queued (fp is then the loader's) */
++static int load_start(Player *p, FILE *fp, uint32_t size) {
++    AdxLoad *j;
++    uint32_t first;
++    if (sLoadMode < 0) {
++        sLoadMode = getenv("BT4_ADX_ASYNC") == NULL || atoi(getenv("BT4_ADX_ASYNC")) != 0;
++        sLoadCheck = getenv("BT4_ADX_ASYNC_CHECK") != NULL && atoi(getenv("BT4_ADX_ASYNC_CHECK")) != 0;
++    }
++    if (!sLoadMode || p == sPlayers || size <= LOAD_FIRST + LOAD_PIECE / 4) {
++        return 0;
++    }
++    if (!sLoadThread) {
++        pthread_t t;
++        if (pthread_create(&t, NULL, load_rest, NULL) != 0) {
++            sLoadMode = 0;
++            return 0;
++        }
++        pthread_detach(t);
++        sLoadThread = 1;
++    }
++    if ((j = calloc(1, sizeof *j)) == NULL) {
++        return 0;
++    }
++    first = (uint32_t)fread(p->file, 1, LOAD_FIRST, fp);
++    if (first < LOAD_FIRST) { /* (shorter than it said: all of it is here) */
++        free(j);
++        p->size = first;
++        p->loaded = first;
++        fclose(fp);
++        return 1;
++    }
++    p->size = size;
++    p->loaded = first;
++    j->fp = fp;
++    j->buf = p->file;
++    j->size = size;
++    j->done = first;
++    j->p = p;
++    snprintf(j->path, sizeof j->path, "%s", p->path);
++    pthread_mutex_lock(&sLoadLock);
++    p->job = j;
++    if (sLoadTail != NULL) sLoadTail->next = j; else sLoadHead = j;
++    sLoadTail = j;
++    pthread_cond_signal(&sLoadWake);
++    pthread_mutex_unlock(&sLoadLock);
++    return 1;
++}
++
++/* stop(): 1 if the file was still being read: the loader frees it */
++static int load_cancel(Player *p) {
++    int had;
++    pthread_mutex_lock(&sLoadLock);
++    had = p->job != NULL;
++    if (had) {
++        p->job->p = NULL;
++        p->job = NULL;
++    }
++    pthread_mutex_unlock(&sLoadLock);
++    return had;
++}
++
+ static void start(Player *p, const char *path) {
+     SDL_AudioSpec spec;
+     FILE *fp;
+@@ -690,12 +889,17 @@
+         fclose(fp);
+         return;
+     }
+-    p->size = (uint32_t)fread(p->file, 1, (size_t)size, fp);
+-    fclose(fp);
++    if (!load_start(p, fp, (uint32_t)size)) {
++        p->size = (uint32_t)fread(p->file, 1, (size_t)size, fp);
++        p->loaded = p->size;
++        fclose(fp);
++    }
+     if (p->size < 0x40 || be16(p->file) != 0x8000 || p->file[4] != 3 || p->file[5] != FRAME || p->file[6] != 4 ||
+         p->file[7] < 1 || p->file[7] > 2 || (p->file[0x13] & 8)) {
+         fprintf(stderr, "bt3: %s is not an ADX file of the kind the game uses\n", path);
+-        free(p->file);
++        if (!load_cancel(p)) {
++            free(p->file);
++        }
+         p->file = NULL;
+         return;
+     }
+@@ -828,7 +1032,33 @@
+ }
+ #endif
+ 
++/* WiiU-PORT-LAB: BT4_HITCH (gs_core.c): a stream's start that takes 5 ms or more, with its time and file */
++static uint64_t hitch_t0(void) {
++    static int on = -1;
++    struct timespec ts;
++    if (on < 0) on = getenv("BT4_HITCH") != NULL && atoi(getenv("BT4_HITCH")) > 0;
++    if (!on) return 0;
++    clock_gettime(CLOCK_MONOTONIC, &ts);
++    return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
++}
++static void hitch_end(uint64_t t0, const char *what, const char *path) {
++    struct timespec ts;
++    uint64_t dt;
++    if (t0 == 0) return;
++    clock_gettime(CLOCK_MONOTONIC, &ts);
++    dt = (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec - t0;
++    if (dt >= 5000000u) fprintf(stderr, "hitch: %s %u ms: %s\n", what, (unsigned)(dt / 1000000u), path);
++}
++
++static void ADXT_StartAfs_timed(void *adxt, int patid, int fid);
+ void ADXT_StartAfs(void *adxt, int patid, int fid) {
++    uint64_t t0 = hitch_t0();
++    char what[48];
++    ADXT_StartAfs_timed(adxt, patid, fid);
++    snprintf(what, sizeof what, "stream start (archive %d file %d)", patid, fid);
++    hitch_end(t0, what, adxt != NULL ? ((Player *)adxt)->path : "-");
++}
++static void ADXT_StartAfs_timed(void *adxt, int patid, int fid) {
+     char path[512];
+ 
+     if (adxt != NULL) {
+@@ -840,16 +1070,28 @@
+             return;
+         }
+ #endif
++        uint64_t tq[5];
++        tq[0] = hitch_t0();
+         found = Port_FilePath(patid, fid, NULL, path, sizeof(path));
++        tq[1] = hitch_t0();
++        tq[2] = tq[1];
+         if (found) {
+             extern void PortA11y_StreamStart(const char *path); /* a11y_game.c: a voice with its line shown as text */
+             char soundtrack[1800];
+             start(adxt, adxt==sPlayers&&Port_GameProfileAnimeMusicPath(patid,fid,soundtrack,sizeof(soundtrack)) ? soundtrack : path);
++            tq[2] = hitch_t0();
+             PortA11y_StreamStart(path);
+         }
++        tq[3] = hitch_t0();
+         if (found || (by_ticks() && Port_NetActive() && disc_blanks(path) != 0)) { /* (a match: counted even when this copy lacks the file) */
+             view_start(adxt, path, found);
+         }
++        tq[4] = hitch_t0();
++        if (tq[0] != 0 && tq[4] - tq[0] >= 5000000u) {
++            fprintf(stderr, "hitch: stream start parts (ms): path %u, start %u, a11y %u, view %u\n",
++                    (unsigned)((tq[1] - tq[0]) / 1000000u), (unsigned)((tq[2] - tq[1]) / 1000000u),
++                    (unsigned)((tq[3] - tq[2]) / 1000000u), (unsigned)((tq[4] - tq[3]) / 1000000u));
++        }
+     }
+ }
+ 
+--- a/port/src/gs/gs_core.c
++++ b/port/src/gs/gs_core.c
+@@ -3834,6 +3834,24 @@
+    Gfx_EndFrame mark them (k = 0 .. PH_N - 1, in order; 0 starts a frame, the last one ends it; marks outside a fight
+    frame are ignored). Frames whose picture is drawn and frames left out (gsSkipFrame) apart, every 60 frames, in
+    microseconds a frame. */
++/* WiiU-PORT-LAB: BT4_HITCH: the steps of a fight frame between Heap_TagCheck's marks (src/sys/heap.c; battle.c's
++   Battle_Update has them between its parts): a slow frame's line lists the steps of 3 ms or more, each named by
++   the mark that ended it ("t<mark>"), "end" up to the end of Battle_Update. */
++static uint64_t sHmLast;
++static char sHmLine[256];
++static int sHmAt;
++void Port_HitchMark(int tag) {
++    uint64_t t;
++    if (!hitch_ms() || sHmLast == 0) {
++        return;
++    }
++    t = now_ns();
++    if (t - sHmLast >= 3000000u && sHmAt < (int)sizeof sHmLine - 24) {
++        sHmAt += snprintf(sHmLine + sHmAt, sizeof sHmLine - sHmAt, " t%d %u", tag, (unsigned)((t - sHmLast) / 1000000u));
++    }
++    sHmLast = t;
++}
++
+ #define PH_N 13
+ void Port_Phase(int k) {
+     extern int gsSkipFrame; /* gs_draw.c */
+@@ -3856,6 +3874,14 @@
+         return;
+     }
+     t[k] = now_ns();
++    if (hitch_ms() && k == 4) { /* (Battle_Update begins) */
++        sHmLast = t[k];
++        sHmAt = 0;
++        sHmLine[0] = 0;
++    } else if (hitch_ms() && k == 5 && sHmLast != 0) {
++        Port_HitchMark(-1);
++        sHmLast = 0;
++    }
+     if (k != PH_N - 1) {
+         return;
+     }
+@@ -3869,7 +3895,7 @@
+                 at += snprintf(line + at, sizeof line - at, " %s %u", name[i], (unsigned)(d / 1000000u));
+             }
+         }
+-        fprintf(stderr, "%s\n", line);
++        fprintf(stderr, "%s%s%s\n", line, sHmAt ? " | Battle_Update steps:" : "", sHmLine);
+     }
+     if (!stat_on()) {
+         memset(t, 0, sizeof t);
+--- a/src/sys/heap.c
++++ b/src/sys/heap.c
+@@ -25,6 +25,9 @@
+     extern char *getenv(const char *name);
+     static s32 enabled=-1;
+     s32 i;
++#ifdef PORT
++    { extern void Port_HitchMark(int tag); Port_HitchMark(phase); } /* WiiU-PORT-LAB: BT4_HITCH's steps (gs_core.c) */
++#endif
+     if(enabled<0)enabled=getenv("BT4_TAG_CHECK_HEAP")!=NULL;
+     if(!enabled)return;
+     if(!TagBattle_Active())return;

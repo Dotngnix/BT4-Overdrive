@@ -793,6 +793,11 @@ static uint32_t sProfOther, sProfGated;
    runs a list that is drawn: the lists the game waits for); =2: only those while it is 2 (a list not drawn) */
 volatile int gPortProfGate = 1;
 static int sProfGate;
+/* =3: only the samples taken while the game's fight frame is in its phase BT4_PROF_PHASE (default 4, Battle_Update)
+   and has been for more than BT4_PROF_LONG ms (default 20): what the long frames do (gs_core.c Port_Phase sets these,
+   little-endian) */
+volatile uint32_t gPortPhaseNow = 0xFFFFFFFFu, gPortPhaseUs;
+static uint32_t sProfPhase = 4, sProfLongUs = 20000;
 static void prof_alarm(OSAlarm *alarm, OSContext *ctx)
 {
     uint32_t sp = ctx->gpr[1];
@@ -801,7 +806,16 @@ static void prof_alarm(OSAlarm *alarm, OSContext *ctx)
     if (gate >= 0x1000000u) { /* (gs_core.c is built little-endian: its stores land byte-swapped) */
         gate = __builtin_bswap32(gate);
     }
-    if (sProfGate && gate != (uint32_t)sProfGate) {
+    if (sProfGate == 3) { /* (no clock here, in the alarm: the samples in a row that saw the same phase mark) */
+        static uint32_t lastMark, inRow;
+        uint32_t ph = __builtin_bswap32(gPortPhaseNow), mark = gPortPhaseUs;
+        inRow = mark == lastMark ? inRow + 1 : 0;
+        lastMark = mark;
+        if (ph != sProfPhase || inRow * 1000u < sProfLongUs) { /* (the alarm: every 1 ms) */
+            sProfGated++;
+            return;
+        }
+    } else if (sProfGate && gate != (uint32_t)sProfGate) {
         sProfGated++;
         return;
     }
@@ -865,6 +879,12 @@ static int profiler(int argc, void *argv)
         next = OSGetTime() + OSSecondsToTicks(20);
     }
     sProfGate = getenv("BT4_PROF_GATE") != NULL ? atoi(getenv("BT4_PROF_GATE")) : 0;
+    if (getenv("BT4_PROF_PHASE") != NULL) {
+        sProfPhase = (uint32_t)atoi(getenv("BT4_PROF_PHASE"));
+    }
+    if (getenv("BT4_PROF_LONG") != NULL) {
+        sProfLongUs = (uint32_t)atoi(getenv("BT4_PROF_LONG")) * 1000u;
+    }
     if (getenv("BT4_PROF_RENDER") != NULL && gx2rt_thread() != NULL) {
         sProf = gx2rt_thread();
         printf("BT4 Wii U: profiling the GX2 thread\n");

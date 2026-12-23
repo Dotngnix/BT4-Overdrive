@@ -160,6 +160,7 @@ static void set_pipe(int pipe)
 
 #include "hud_gx2.inc"
 #include "hud_modern.inc"
+#include "menu_modern.inc"
 extern uint64_t SDL_GetTicksNS(void);
 
 /* gs_gl.c draw_params: a draw's Params block (a native pass: its four values) */
@@ -624,6 +625,7 @@ static void frame_end(void)
                 }
             }
         }
+        menu_append(GsDraw_TargetGet((uint32_t)gGsMainFbp, 0)); /* menu_modern.inc */
         hud_append(GsDraw_TargetGet((uint32_t)gGsMainFbp, 0));
         fps_overlay(GsDraw_TargetGet((uint32_t)gGsMainFbp, 0));
     }

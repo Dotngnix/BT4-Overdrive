@@ -1,0 +1,176 @@
+WiiU-PORT-LAB: Modern main menu: the game's option plates, arrows, dragon-ball row and message window hidden, its state handed to the renderer (menu_modern.c, BT4_MODERN_MENU / setting modern_menu)
+
+--- a/src/menu/menu_a.c
++++ b/src/menu/menu_a.c
+@@ -77,6 +77,8 @@
+ #include "menu/tbo_art.h"
+ #include "../../port/src/gs/game_profile.h"
+ #include "../../port/src/gs/online_language.h"
++#include "../../port/src/gs/menu_modern.h"
++#include "sys/color_fade.h"
+ 
+ #include "menu/port_screen.h"
+ #include "menu/tbo_art.h"
+@@ -619,6 +621,49 @@
+         FlashAnim_Scroll(flash, &ref, &uv, &gMainMenu->cloud[i], NULL, i ? -0.18962963f : -0.35555556f, 0.0f);
+     }
+ 
++#ifdef PORT
++    if (PortMenuModern_On()) {
++        /* The modern main menu (port/src/gs/menu_modern.c; drawn by the renderer over the picture): the movie's
++           backdrop, clouds, road and guides stay; its option plates, arrows and dragon-ball row are hidden, and the
++           message window is not drawn. What the menu does is unchanged: only what is drawn. */
++        static char *const kHide[] = {"mc_menu_plate_1", "mc_menu_plate_2", "mc_menu_plate_3", "mc_menu_plate_4",
++                                      "mc_menu_plate_5", "mc_menu_plate_6", "mc_menu_plate_7", "mc_menu_yajirusi",
++                                      "mc_menu_yajirusi_up", "mc_menu_yajirusi_down", "mc_ch_a_db_1", "mc_ch_a_db_2",
++                                      "mc_ch_a_db_3", "mc_ch_a_db_4", "mc_ch_a_db_5", "mc_ch_a_db_6", "mc_ch_a_db_7"};
++        PortMenuState st;
++        s32 k;
++        for (k = 0; k < (s32)(sizeof(kHide) / sizeof(kHide[0])); k++) {
++            Flash_FindLabel(flash, NULL, kHide[k], &ref);
++            Flash_ClipSetFlags(flash, &ref, 2, 0);
++        }
++        memset(&st, 0, sizeof(st));
++        st.screen = 1;
++        st.count = gMainMenu->itemCount < PORT_MENU_ITEMS ? gMainMenu->itemCount : PORT_MENU_ITEMS;
++        for (k = 0; k < st.count; k++) {
++            st.items[k] = gMainMenu->items[k];
++        }
++        st.cur = (gMainMenu->top + gMainMenu->cursor + 1) % gMainMenu->itemCount;
++        st.unlock = gSaveData->unlockFlags & 0x7F;
++        st.fade = gColorFade.a;
++        st.leaving = (gMainMenu->flags & MAINMENU_LEAVING) != 0;
++        st.ready = (gMainMenu->flash[0].flags & MFLASH_PAD) != 0;
++        st.english = Port_GameProfileEnglish();
++        {
++            static unsigned tick;
++            st.tick = ++tick;
++        }
++        PortMenuModern_Publish(&st);
++        for (i = 0; i < MAINMENU_FLASH_NUM; i++) {
++            Flash_Draw(&gMainMenu->flash[i]);
++        }
++        {
++            extern void IconWin_PortAdvance(void);
++            IconWin_PortAdvance();
++        }
++        Port_MenuPage(0);
++        return;
++    }
++#endif
+     for (i = 0; i < MAINMENU_FLASH_NUM; i++) {
+         Flash_Draw(&gMainMenu->flash[i]);
+     }
+@@ -918,6 +963,9 @@
+         }
+     }
+     sceGsSyncPath(0, 0);
++#ifdef PORT
++    PortMenuModern_Leave();
++#endif
+     MainMenu_Term();
+     Dma_ResetBuffers();
+     return result;
+--- a/src/battle/view_a_c.c
++++ b/src/battle/view_a_c.c
+@@ -60,6 +60,14 @@
+     }
+ }
+ 
++#ifdef PORT
++/* The window's animation stepped as IconWin_Draw does, without drawing it (the modern main menu draws its own
++   heading: port/src/gs/menu_modern.c) */
++void IconWin_PortAdvance(void) {
++    Flash_Advance(&gIconWin->flash);
++}
++#endif
++
+ /* Starts the opening animation. */
+ void IconWin_Open(void) {
+     Flash_GotoLabel(&gIconWin->flash, "fl_in", 1);
+--- a/port/src/gs/menu_modern.c
++++ b/port/src/gs/menu_modern.c
+@@ -0,0 +1,54 @@
++/* WiiU-PORT-LAB: the modern menus' state handed from the game's thread to the renderer's (menu_modern.h).
++   It only copies what the menu code already decided: nothing here changes the game's state, its random numbers or
++   what it reads from the pad, so the game runs the same with the modern menus on or off. */
++#include <stdlib.h>
++#include <string.h>
++
++#include "menu_modern.h"
++
++extern int Port_Setting(const char *name, int def); /* plat_settings.c */
++
++static PortMenuState sState;
++static volatile unsigned sSeq; /* odd while it is written */
++
++int PortMenuModern_On(void) {
++    static int on = -1;
++    if (on < 0) {
++        const char *e = getenv("BT4_MODERN_MENU");
++        on = e != NULL ? atoi(e) != 0 : Port_Setting("modern_menu", 1) != 0;
++    }
++    return on;
++}
++
++static void put(const PortMenuState *s) {
++    __atomic_add_fetch(&sSeq, 1, __ATOMIC_ACQ_REL);
++    memcpy(&sState, s, sizeof(*s));
++    __atomic_add_fetch(&sSeq, 1, __ATOMIC_ACQ_REL);
++}
++
++void PortMenuModern_Publish(const PortMenuState *s) {
++    put(s);
++}
++
++void PortMenuModern_Leave(void) {
++    PortMenuState s;
++    memset(&s, 0, sizeof(s));
++    put(&s);
++}
++
++int PortMenuModern_Read(PortMenuState *out) {
++    int tries;
++    for (tries = 0; tries < 64; tries++) {
++        unsigned a = __atomic_load_n(&sSeq, __ATOMIC_ACQUIRE), b;
++        if (a & 1) {
++            continue;
++        }
++        memcpy(out, &sState, sizeof(*out));
++        __atomic_thread_fence(__ATOMIC_ACQUIRE);
++        b = __atomic_load_n(&sSeq, __ATOMIC_ACQUIRE);
++        if (a == b) {
++            return out->screen != 0;
++        }
++    }
++    return 0;
++}
+--- a/port/src/gs/menu_modern.h
++++ b/port/src/gs/menu_modern.h
+@@ -0,0 +1,26 @@
++/* WiiU-PORT-LAB: the modern menus' state, from the game's menu code to the renderer that draws them
++   (ports/bt4/wiiu/menu_modern.inc on the Wii U). GPL-3.0 (the lab's), AGPL-3.0 with the decomp. */
++#ifndef PORT_MENU_MODERN_H
++#define PORT_MENU_MODERN_H
++
++#define PORT_MENU_ITEMS 16
++
++typedef struct PortMenuState {
++    int screen;                  /* 0 none, 1 the main menu */
++    int items[PORT_MENU_ITEMS];  /* the entries' ids in list order (MainMenu.items) */
++    int count;
++    int cur;                     /* list index under the cursor */
++    int unlock;                  /* the save's dragon balls (unlockFlags & 0x7F) */
++    int fade;                    /* the screen's black fade, 0..128 (gColorFade.a) */
++    int leaving;                 /* an entry was chosen: the screen is going */
++    int ready;                   /* the screen takes input (its movie's "pad") */
++    int english;                 /* the game's text is English */
++    unsigned tick;               /* + 1 each frame the game drew it */
++} PortMenuState;
++
++int PortMenuModern_On(void);                          /* setting "modern_menu" (default 1), env BT4_MODERN_MENU */
++void PortMenuModern_Publish(const PortMenuState *s);  /* the game, each frame it draws the screen */
++void PortMenuModern_Leave(void);                      /* the game, when the screen is gone */
++int PortMenuModern_Read(PortMenuState *out);          /* the renderer: 1 if a screen is up */
++
++#endif

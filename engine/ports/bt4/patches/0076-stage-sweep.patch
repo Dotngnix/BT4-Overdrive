@@ -1,0 +1,25 @@
+WiiU-PORT-LAB: Demo: BT4_STAGE_SWEEP, each looped demo fight on the next stage (measuring hook)
+
+--- a/src/battle/view_b_c.c
++++ b/src/battle/view_b_c.c
+@@ -228,6 +228,20 @@
+         extern s32 gPortVariant;
+         if(testStage>=0&&testStage<(gPortVariant?99:35))stage=testStage;
+     }
++    /* WiiU-PORT-LAB: BT4_STAGE_SWEEP=1 (a measuring hook, with BT3_DEMO_LOOP): each demo fight on the next stage,
++       from BT4_STAGE_SWEEP_FROM (default 0) through the 35 stages, logged, for measuring every stage's speed with
++       the same fighters and no menus */
++    if (getenv("BT4_STAGE_SWEEP") != NULL && atoi(getenv("BT4_STAGE_SWEEP")) != 0) {
++        static s32 sweep = -1;
++        extern int printf(const char *, ...);
++        s32 count = 35; /* CHARSEL_STAGE_RANDOM: ids from 0x23 on are not real stages (the B14 variant too) */
++        if (sweep < 0) {
++            sweep = getenv("BT4_STAGE_SWEEP_FROM") != NULL ? atoi(getenv("BT4_STAGE_SWEEP_FROM")) % count : 0;
++        }
++        stage = sweep;
++        sweep = (sweep + 1) % count;
++        printf("bt4: stage sweep: stage %d\n", (int)stage);
++    }
+ #endif
+     BattleSetup_SetRule(0, 7, bgm, 5, 4, stage, 0);
+     BattleSetup_SetSide(0, 2, 0, 1, 1, 1, 0, NULL);

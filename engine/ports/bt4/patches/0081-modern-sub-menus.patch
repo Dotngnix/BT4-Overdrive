@@ -1,0 +1,858 @@
+WiiU-PORT-LAB: Modern mode menus: Duel, Dragon History, Ultimate Battle, World Tour, Training, Evolution Z, Disc Fusion and Options publish their rows to the renderer (menu_modern.c) and hide their plates, window bodies, heading and message windows (Flash_PortHide, FLASH_CLIP_PORT_HIDE, FLASH_PORT_NO_ROOT_SHAPES); the guide's line becomes the description
+
+--- a/src/sys/gfxm_c.c
++++ b/src/sys/gfxm_c.c
+@@ -17,6 +17,10 @@
+ static int gPortFlashMeasure;  /* FlashDraw_Quad only measures (gPortFlashBox: the leftmost and rightmost x) */
+ static float gPortFlashBox[2];
+ #include "port_render_markers.h"
++#ifdef PORT
++#include <stdlib.h>
++#include <stdio.h>
++#endif
+ static const void *sPortraitFade[2];
+ static u64 sPortraitPrim;
+ void Flash_PortPortraits(const void *a,const void *b){sPortraitFade[0]=a;sPortraitFade[1]=b;}
+@@ -625,10 +629,18 @@
+     s32 i;
+     s32 j;
+ 
++#ifdef PORT
++    if (slot->shape != NULL && !(parent == NULL && (flash->flags & FLASH_PORT_NO_ROOT_SHAPES))) {
++#else
+     if (slot->shape != NULL) {
++#endif
+         FlashShape_Draw(slot->shape, parent, flash);
+     }
++#ifdef PORT
++    if (clip != NULL && (clip->flags & FLASH_CLIP_VISIBLE) && !(clip->flags & FLASH_CLIP_PORT_HIDE)) {
++#else
+     if (clip != NULL && (clip->flags & FLASH_CLIP_VISIBLE)) {
++#endif
+         prop = clip->prop;
+         if (parent != NULL) {
+             prop.flags |= parent->flags & (FLASH_OV_MASK | FLASH_OV_MASK_SET);
+@@ -1278,6 +1290,70 @@
+ }
+ 
+ #ifdef PORT
++/* The modern menus (port/src/gs/menu_modern.c): hides a clip and its namesakes, or shows them again, apart from
++   the game's own visibility (FLASH_CLIP_PORT_HIDE): what the movie does with them is unchanged. */
++void Flash_PortHide(Flash *flash, char *parent, char *name, s32 on) {
++    FlashRef ref;
++    Flash_FindLabel(flash, parent, name, &ref);
++    if (ref.index >= 0) {
++        FlashClipList_SetFlags(flash->clips, &ref, FLASH_CLIP_PORT_HIDE, on);
++    }
++}
++
++/* Hides (or shows again) the shapes placed on the movie's own timeline, not in a clip: on most menu screens the
++   bodies of their windows and plates. */
++void Flash_PortRootShapes(Flash *flash, s32 hide) {
++    if (hide) {
++        flash->flags |= FLASH_PORT_NO_ROOT_SHAPES;
++    } else {
++        flash->flags &= ~FLASH_PORT_NO_ROOT_SHAPES;
++    }
++}
++
++/* The same for every clip whose name starts with `prefix`. */
++void Flash_PortHidePrefix(Flash *flash, char *prefix, s32 on) {
++    u32 i, n = strlen(prefix);
++    for (i = 0; i < flash->clips->count; i++) {
++        FlashClip *clip = &flash->clips->items[i];
++        if (strncmp(clip->name, prefix, n) == 0) {
++            if (on) {
++                clip->flags |= FLASH_CLIP_PORT_HIDE;
++            } else {
++                clip->flags &= ~FLASH_CLIP_PORT_HIDE;
++            }
++        }
++    }
++}
++
++/* BT4_MENU_CLIPS=1: the clips of each movie drawn, once, in the log (to find what a modern menu hides). */
++void Flash_PortDump(Flash *flash, const char *tag) {
++    static u8 *seen[64];
++    static s32 on = -1, count;
++    s32 k;
++    u32 i;
++    if (on < 0) {
++        const char *e = getenv("BT4_MENU_CLIPS");
++        on = e != NULL && atoi(e) != 0;
++    }
++    if (!on || flash->data == NULL) {
++        return;
++    }
++    for (k = 0; k < count; k++) {
++        if (seen[k] == flash->data) {
++            return;
++        }
++    }
++    if (count < 64) {
++        seen[count++] = flash->data;
++    }
++    for (i = 0; i < flash->clips->count; i++) {
++        FlashClip *clip = &flash->clips->items[i];
++        if (clip->name[0] != '\0') {
++            fprintf(stderr, "bt4: clips %s %u: %s flags %x\n", tag, i, clip->name, clip->flags);
++        }
++    }
++}
++
+ /* A port-owned menu sprite in place of a clip's baked picture. The original timeline,
+    transforms, visibility and fade still control the replacement. */
+ void Flash_ClipSetCustomDraw(Flash *flash, FlashRef *ref, void *fn, void *arg) {
+--- a/include/sys/gfxm_c.h
++++ b/include/sys/gfxm_c.h
+@@ -127,6 +127,7 @@
+ #define FLASH_CLIP_USED 1
+ #define FLASH_CLIP_VISIBLE 2
+ #define FLASH_CLIP_FREE_RUN 8 /* keeps advancing while its parent is stopped */
++#define FLASH_CLIP_PORT_HIDE 0x40000000 /* PORT: hidden by a modern menu (Flash_PortHide) */
+ 
+ /* A sprite instance. One exists for every sprite definition of the file (record of tag 2). */
+ typedef struct FlashClip {
+@@ -156,6 +157,7 @@
+ #define FLASH_PAD 2         /* set by the action url "pad" "true", cleared by "pad" "false" */
+ #define FLASH_HIDE 4        /* Flash_Draw draws nothing */
+ #define FLASH_END 8         /* set by the action url "trigger" "end"; cleared by every Flash_Advance */
++#define FLASH_PORT_NO_ROOT_SHAPES 0x40000000 /* PORT: the root timeline's shapes are not drawn (Flash_PortRootShapes) */
+ 
+ /* A movie instance (the animation object the menus and the HUD embed). */
+ typedef struct Flash {
+--- a/include/menu/menu_a.h
++++ b/include/menu/menu_a.h
+@@ -108,6 +108,13 @@
+ extern void Flash_FindLabel(MFlash *flash, char *parent, char *name, MFlashRef *out);
+ extern void Flash_ClipGotoLabel(MFlash *flash, MFlashRef *ref, char *label);
+ extern void Flash_ClipSetFlags(MFlash *flash, MFlashRef *ref, s32 props, s32 on);
++#ifdef PORT
++/* src/sys/gfxm_c.c: the modern menus hide a movie's clips apart from its own visibility (port/src/gs/menu_modern.c) */
++extern void Flash_PortHide(MFlash *flash, char *parent, char *name, s32 on);
++extern void Flash_PortHidePrefix(MFlash *flash, char *prefix, s32 on);
++extern void Flash_PortDump(MFlash *flash, const char *tag);
++extern void Flash_PortRootShapes(MFlash *flash, s32 hide);
++#endif
+ extern void Flash_ClipSetUv(MFlash *flash, MFlashRef *ref, MFlashUv *uv);
+ extern void Flash_ClipSetTex(MFlash *flash, MFlashRef *ref, s32 tex);
+ extern void FlashAnim_Blink(MFlash *flash, MFlashRef *ref, s32 *timer, s32 frame);
+--- a/src/menu/menu_a.c
++++ b/src/menu/menu_a.c
+@@ -79,6 +79,27 @@
+ #include "../../port/src/gs/online_language.h"
+ #include "../../port/src/gs/menu_modern.h"
+ #include "sys/color_fade.h"
++extern s32 Dialog_PortShown(void); /* src/sys/dialog.c */
++
++/* A mode's modern menu (port/src/gs/menu_modern.c, drawn by the renderer over the picture) over a movie whose rows
++   are the plates "mc_menu_plate_N": the plates, their arrows and (rootShapes) the bodies of the movie's windows, the
++   shapes of its own timeline, are hidden, and the rows in `st` are published with the cursor. While a dialog is up
++   (a memory card question) or `on` is 0, the game's own screen is shown. Returns 1 when published. */
++s32 PortModern_Plates(MFlash *flash, s32 on, s32 rootShapes, PortMenuState *st, s32 cur, s32 leaving) {
++    on = on && PortMenuModern_On() && !Dialog_PortShown();
++    Flash_PortHidePrefix(flash, "mc_menu_plate", on);
++    Flash_PortHidePrefix(flash, "mc_yajirusi", on);
++    Flash_PortRootShapes(flash, on && rootShapes);
++    if (!on) {
++        return 0;
++    }
++    st->cur = cur;
++    st->fade = gColorFade.a;
++    st->leaving = leaving != 0;
++    st->ready = (flash->flags & MFLASH_PAD) != 0;
++    PortMenuModern_Publish(st);
++    return 1;
++}
+ 
+ #include "menu/port_screen.h"
+ #include "menu/tbo_art.h"
+--- a/src/battle/view_a_b.c
++++ b/src/battle/view_a_b.c
+@@ -58,8 +58,68 @@
+ }
+ 
+ /* Steps and draws the window with one line of its text file. The first two arguments are not used. */
++#ifdef PORT
++#include "../../port/src/gs/menu_modern.h"
++
++/* Line `line` of a text file (a table of byte offsets to UTF-16 strings that begin with U+FEFF, as
++   TextBox_AttachLine reads it) as UTF-8, line breaks and runs of spaces made one space. "" when there is none. */
++void Port_TextLineUtf8(void *text, s32 line, char *out, s32 cap) {
++    u32 *file = (u32 *)text;
++    u32 ofs, c;
++    u16 *str;
++    s32 n = 0, i, space = 0;
++
++    out[0] = '\0';
++    if (file == NULL || line < 0 || line >= 0x1000 || (u32)line + 1 >= file[1] >> 2) {
++        return;
++    }
++    ofs = file[line + 1] >> 2 << 2;
++    if (ofs == 0 || ofs >= 0x200000) {
++        return;
++    }
++    str = (u16 *)((u8 *)file + ofs);
++    if (str[0] != 0xFEFF) {
++        return;
++    }
++    for (i = 1; str[i] != 0 && i < 1024; i++) {
++        c = str[i];
++        if (c <= ' ') {
++            space = n > 0;
++            continue;
++        }
++        if (n + space + 3 >= cap) {
++            break;
++        }
++        if (space) {
++            out[n++] = ' ';
++            space = 0;
++        }
++        if (c < 0x80) {
++            out[n++] = (char)c;
++        } else if (c < 0x800) {
++            out[n++] = (char)(0xC0 | c >> 6);
++            out[n++] = (char)(0x80 | (c & 0x3F));
++        } else {
++            out[n++] = (char)(0xE0 | c >> 12);
++            out[n++] = (char)(0x80 | (c >> 6 & 0x3F));
++            out[n++] = (char)(0x80 | (c & 0x3F));
++        }
++    }
++    out[n] = '\0';
++}
++#endif
++
+ void MsgWin_Draw(s32 unused0, s32 unused1, s32 line) {
+ #ifdef PORT
++    if (PortMenuModern_Holding()) {
++        /* a modern menu is up: its line is drawn by the renderer (port/src/gs/menu_modern.c), the window only steps */
++        char buf[320];
++        Port_TextLineUtf8(gMsgWin->text, line, buf, sizeof(buf));
++        PortMenuModern_Desc(buf);
++        Flash_Advance(gMsgWin->flash);
++        PortMenuModern_Release();
++        return;
++    }
+     int menuPart = Port_MenuFooter(gMsgWin->side);
+ #endif
+     FlashRef ref;
+--- a/src/battle/view_a_c.c
++++ b/src/battle/view_a_c.c
+@@ -50,10 +50,18 @@
+ }
+ 
+ /* Steps and draws the window. */
++#ifdef PORT
++extern int PortMenuModern_Holding(void); /* port/src/gs/menu_modern.c: a modern menu draws its own heading */
++#endif
+ void IconWin_Draw(void) {
+     s32 i;
+ 
+     Flash_Advance(&gIconWin->flash);
++#ifdef PORT
++    if (PortMenuModern_Holding()) {
++        return;
++    }
++#endif
+     /* a loop over one movie, as in the other windows: the call is not a tail call */
+     for (i = 0; i < 1; i++) {
+         Flash_Draw(&gIconWin->flash);
+--- a/src/sys/dialog.c
++++ b/src/sys/dialog.c
+@@ -547,6 +547,13 @@
+     return (gDialog->flags >> 1) & 1;
+ }
+ 
++#ifdef PORT
++/* 1 while a dialog exists and is open (the modern menus show the game's own screen under it) */
++s32 Dialog_PortShown(void) {
++    return gDialog != NULL && (gDialog->flags & DIALOG_FLAG_OPEN) != 0;
++}
++#endif
++
+ /* 1 while the window is fully open (the animation's flag bit 1). */
+ s32 Dialog_IsOpen(void) {
+     return (gDialog->flash[0].flags >> 1) & 1;
+--- a/port/src/gs/menu_modern.c
++++ b/port/src/gs/menu_modern.c
+@@ -3,6 +3,7 @@
+    what it reads from the pad, so the game runs the same with the modern menus on or off. */
+ #include <stdlib.h>
+ #include <string.h>
++#include <stdio.h>
+ 
+ #include "menu_modern.h"
+ 
+@@ -20,6 +21,12 @@
+     return on;
+ }
+ 
++extern int Port_GameProfileEnglish(void); /* game_profile.c */
++
++static int sHold;          /* a mode's menu was published this frame: its heading and message windows are not drawn */
++static char sDesc[320];    /* the message window's last line */
++static unsigned sTick;
++
+ static void put(const PortMenuState *s) {
+     __atomic_add_fetch(&sSeq, 1, __ATOMIC_ACQ_REL);
+     memcpy(&sState, s, sizeof(*s));
+@@ -27,9 +34,51 @@
+ }
+ 
+ void PortMenuModern_Publish(const PortMenuState *s) {
++    if (s->screen == 2) {
++        PortMenuState t;
++        memcpy(&t, s, sizeof(t));
++        memcpy(t.desc, sDesc, sizeof(t.desc));
++        t.tick = ++sTick;
++        put(&t);
++        sHold = 1;
++        return;
++    }
+     put(s);
+ }
+ 
++const char *PortMenuModern_Tr(const char *es, const char *en) {
++    return Port_GameProfileEnglish() && en != NULL ? en : es;
++}
++
++void PortMenuModern_Begin(PortMenuState *s, const char *crumbEs, const char *crumbEn, const char *titleEs,
++                          const char *titleEn) {
++    memset(s, 0, sizeof(*s));
++    s->screen = 2;
++    s->english = Port_GameProfileEnglish();
++    snprintf(s->crumb, sizeof(s->crumb), "%s", PortMenuModern_Tr(crumbEs, crumbEn));
++    snprintf(s->title, sizeof(s->title), "%s", PortMenuModern_Tr(titleEs, titleEn));
++}
++
++void PortMenuModern_Row(PortMenuState *s, const char *es, const char *en, const char *value) {
++    if (s->count < PORT_MENU_ITEMS) {
++        PortMenuRow *r = &s->rows[s->count++];
++        snprintf(r->name, sizeof(r->name), "%s", PortMenuModern_Tr(es, en));
++        snprintf(r->value, sizeof(r->value), "%s", value != NULL ? value : "");
++    }
++}
++
++int PortMenuModern_Holding(void) {
++    return sHold;
++}
++
++void PortMenuModern_Desc(const char *utf8) {
++    snprintf(sDesc, sizeof(sDesc), "%s", utf8 != NULL ? utf8 : "");
++}
++
++void PortMenuModern_Release(void) {
++    sHold = 0;
++}
++
+ void PortMenuModern_Leave(void) {
+     PortMenuState s;
+     memset(&s, 0, sizeof(s));
+--- a/port/src/gs/menu_modern.h
++++ b/port/src/gs/menu_modern.h
+@@ -5,9 +5,14 @@
+ 
+ #define PORT_MENU_ITEMS 16
+ 
++typedef struct PortMenuRow {
++    char name[44];               /* UTF-8 */
++    char value[28];              /* UTF-8, "" for none: drawn at the row's right end */
++} PortMenuRow;
++
+ typedef struct PortMenuState {
+-    int screen;                  /* 0 none, 1 the main menu */
+-    int items[PORT_MENU_ITEMS];  /* the entries' ids in list order (MainMenu.items) */
++    int screen;                  /* 0 none, 1 the main menu, 2 a mode's menu (its rows given as text) */
++    int items[PORT_MENU_ITEMS];  /* the main menu: the entries' ids in list order (MainMenu.items) */
+     int count;
+     int cur;                     /* list index under the cursor */
+     int unlock;                  /* the save's dragon balls (unlockFlags & 0x7F) */
+@@ -16,6 +21,14 @@
+     int ready;                   /* the screen takes input (its movie's "pad") */
+     int english;                 /* the game's text is English */
+     unsigned tick;               /* + 1 each frame the game drew it */
++    /* screen 2 */
++    char crumb[48];              /* the small line over the title: where it is ("MENÚ PRINCIPAL", "DUELO") */
++    char title[40];
++    unsigned dim;                /* rows drawn greyed (not available) */
++    int edit;                    /* the value of the row under the cursor is being changed (arrows beside it) */
++    int level;                   /* which of the screen's lists is shown (a change slides the rows in) */
++    PortMenuRow rows[PORT_MENU_ITEMS];
++    char desc[320];              /* the guide's line about the row (the message window's), UTF-8 */
+ } PortMenuState;
+ 
+ int PortMenuModern_On(void);                          /* setting "modern_menu" (default 1), env BT4_MODERN_MENU */
+@@ -23,4 +36,23 @@
+ void PortMenuModern_Leave(void);                      /* the game, when the screen is gone */
+ int PortMenuModern_Read(PortMenuState *out);          /* the renderer: 1 if a screen is up */
+ 
++/* A mode's menu (screen 2), from its draw function: Begin, a Row for each row, then Publish (after which the
++   message window's line is taken as the description and that window and the heading window are not drawn). */
++void PortMenuModern_Begin(PortMenuState *s, const char *crumbEs, const char *crumbEn, const char *titleEs,
++                          const char *titleEn);
++void PortMenuModern_Row(PortMenuState *s, const char *es, const char *en, const char *value);
++int PortMenuModern_Holding(void);                     /* 1: the heading and message windows are not drawn */
++void PortMenuModern_Desc(const char *utf8);           /* the message window's line, while holding */
++void PortMenuModern_Release(void);                    /* the message window is done for this frame */
++const char *PortMenuModern_Tr(const char *es, const char *en); /* the one for the game's language */
++
++/* src/battle/view_a_b.c: line `line` of one of the game's text files as UTF-8 ("" when there is none) */
++void Port_TextLineUtf8(void *text, int line, char *out, int cap);
++
++#ifdef MENU_MENU_A_H
++/* src/menu/menu_a.c: a mode's menu whose rows are the movie's "mc_menu_plate_N" (hidden with their arrows and, with
++   rootShapes, the window bodies); publishes `st` unless a dialog is up or `on` is 0. 1 when published. */
++s32 PortModern_Plates(MFlash *flash, s32 on, s32 rootShapes, PortMenuState *st, s32 cur, s32 leaving);
++#endif
++
+ #endif
+--- a/src/menu/menu_g_c.c
++++ b/src/menu/menu_g_c.c
+@@ -29,6 +29,7 @@
+     s32 selected=gDuelMenu->sel[DUEL_LEVEL_TYPE]==3;
+     extern s32 Port_MenusWide(void);
+     if(gDuelMenu->level!=DUEL_LEVEL_TYPE||!DuelMenu_TagAvailable())return;
++    {extern int PortMenuModern_On(void);if(PortMenuModern_On())return;} /* the modern menu lists it */
+     Ps_PageSet();Ps_SetShift(0);Ps_Align(0);
+     x=(Port_MenusWide()?Ps_Left():0)+43.0f;
+     Ps_Sprite(selected?TBO_MAIN_TAG_ON:TBO_MAIN_TAG_OFF,x,299,x+588,332,0,0,1,1,PS_PLAIN,0x80);
+@@ -385,6 +386,117 @@
+ 
+ /* Draws the background, the guides (blinking, the talker's mouth moving), every plate's text strip, the
+    current values of the five settings, the scrolling cloud and smoke layers, the movie and the two windows. */
++#ifdef PORT
++#include "../../port/src/gs/menu_modern.h"
++#include "sys/color_fade.h"
++
++/* The modern duel menu (port/src/gs/menu_modern.c; drawn by the renderer over the picture): the backdrop stays, the
++   plates and windows of every level are hidden, and each level is published as a list with the saved values.
++   What the menu does is unchanged: only what is drawn. While the "restore the defaults?" question is up, the
++   game's own screen is shown. */
++static void DuelMenu_PortModern(MFlash *flash) {
++    static const char *const kTopEs[4] = {"1 Jugador", "Multijugador", "Espectador", "Ajustes"};
++    static const char *const kTopEn[4] = {"1 Player", "Multiplayer", "Spectator", "Settings"};
++    static const char *const kTypeEs[4] = {"Simple", "Equipos", "Equipos (PD)", "Tag Team"};
++    static const char *const kTypeEn[4] = {"Single", "Team", "Team (DP)", "Tag Team"};
++    static const char *const kSetEs[6] = {"Tiempo", "Nivel de la CPU", "\xc3\x81rbitro", "Transformaci\xc3\xb3n",
++                                          "Destrucci\xc3\xb3n del escenario", "Restaurar valores"};
++    static const char *const kSetEn[6] = {"Duel Time", "CPU Level", "Referee", "Transformation", "Stage Destruction",
++                                          "Restore Defaults"};
++    static const char *const kTimeEs[5] = {"60", "90", "180", "240", "Infinito"};
++    static const char *const kTimeEn[5] = {"60", "90", "180", "240", "Infinite"};
++    static const char *const kCpuEs[5] = {"Muy d\xc3\xa9" "bil", "D\xc3\xa9" "bil", "Normal", "Fuerte", "Muy fuerte"};
++    static const char *const kCpuEn[5] = {"Very Weak", "Weak", "Normal", "Strong", "Very Strong"};
++    static const char *const kRefEs[7] = {"Ox-Sat\xc3\xa1n", "Videl", "Supremo Kai\xc3\xb4", "Shenlong", "Locutor 1",
++                                          "Locutor 2", "Locutor 3"};
++    static const char *const kRefEn[7] = {"Ox-King", "Videl", "Supreme Kai", "Shenron", "Announcer 1", "Announcer 2",
++                                          "Announcer 3"};
++    static const char *const kYesEs[2] = {"S\xc3\xad", "No"};
++    static const char *const kYesEn[2] = {"Yes", "No"};
++    static char *const kHide[] = {"mc_menu_plate", "mc_mode_", "mc_dp_", "mc_battle_set", "mc_set_", "mc_window",
++                                  "mc_yajirusi", "mc_menu_window", "mc_mode_window", "mc_dp_window", "mc_set_window"};
++    PortMenuState st;
++    s32 on = !DM->reset.state, i, k, lv = DM->level, top = DM->sel[DUEL_LEVEL_TOP];
++    char value[28];
++
++    Flash_PortDump(flash, "duel");
++    for (k = 0; k < (s32)(sizeof(kHide) / sizeof(kHide[0])); k++) {
++        Flash_PortHidePrefix(flash, kHide[k], on);
++    }
++    Flash_PortRootShapes(flash, on);
++    if (!on) {
++        return;
++    }
++    top = top < 0 || top > 3 ? 0 : top;
++    switch (lv) {
++    case DUEL_LEVEL_TOP:
++        PortMenuModern_Begin(&st, "MEN\xc3\x9a PRINCIPAL", "MAIN MENU", "DUELO", "DUEL");
++        for (i = 0; i < 4; i++) {
++            PortMenuModern_Row(&st, kTopEs[i], kTopEn[i], NULL);
++        }
++        if (DM->flags & DUELMENU_NO_PAD2) {
++            st.dim |= 2;
++        }
++        break;
++    case DUEL_LEVEL_TYPE:
++        PortMenuModern_Begin(&st, "DUELO", "DUEL", kTopEs[top], kTopEn[top]);
++        for (i = 0; i < (DuelMenu_TagAvailable() ? 4 : 3); i++) {
++            PortMenuModern_Row(&st, kTypeEs[i], kTypeEn[i], NULL);
++        }
++        break;
++    case DUEL_LEVEL_DP:
++        PortMenuModern_Begin(&st, "DUELO", "DUEL", kTypeEs[2], kTypeEn[2]);
++        PortMenuModern_Row(&st, "10 PD", "10 DP", NULL);
++        PortMenuModern_Row(&st, "15 PD", "15 DP", NULL);
++        PortMenuModern_Row(&st, "20 PD", "20 DP", NULL);
++        break;
++    default: {
++        s32 edit = lv == DUEL_LEVEL_VALUE;
++        PortMenuModern_Begin(&st, "DUELO", "DUEL", kTopEs[3], kTopEn[3]);
++        for (i = 0; i < 6; i++) {
++            s32 v = i == 4 ? gSaveData->rule[5] : i < 5 ? gSaveData->rule[i] : 0;
++            s32 v2 = gSaveData->rule[4];
++            if (edit && i == DM->sel[DUEL_LEVEL_SETTING]) {
++                v = DM->value[0];
++                v2 = DM->value[1];
++            }
++            value[0] = '\0';
++            switch (i) {
++            case 0:
++                sprintf(value, "%s", PortMenuModern_Tr(kTimeEs[v % 5], kTimeEn[v % 5]));
++                break;
++            case 1:
++                sprintf(value, "%s", PortMenuModern_Tr(kCpuEs[v % 5], kCpuEn[v % 5]));
++                break;
++            case 2:
++                sprintf(value, "%s", PortMenuModern_Tr(kRefEs[v % 7], kRefEn[v % 7]));
++                break;
++            case 3:
++                sprintf(value, "1P %s%s  2P %s%s", edit && i == DM->sel[DUEL_LEVEL_SETTING] && DM->column == 0 ? "\xc2\xbb" : "",
++                        PortMenuModern_Tr(kYesEs[v & 1], kYesEn[v & 1]),
++                        edit && i == DM->sel[DUEL_LEVEL_SETTING] && DM->column == 1 ? "\xc2\xbb" : "",
++                        PortMenuModern_Tr(kYesEs[v2 & 1], kYesEn[v2 & 1]));
++                break;
++            case 4:
++                sprintf(value, "%s", PortMenuModern_Tr(kYesEs[v & 1], kYesEn[v & 1]));
++                break;
++            }
++            PortMenuModern_Row(&st, kSetEs[i], kSetEn[i], value);
++        }
++        st.edit = edit;
++        lv = DUEL_LEVEL_SETTING;
++        break;
++    }
++    }
++    st.cur = DM->sel[lv];
++    st.level = lv;
++    st.fade = gColorFade.a;
++    st.leaving = (DM->flags & DUELMENU_LEAVING) != 0;
++    st.ready = (DM->flash[0].flags & MFLASH_PAD) != 0;
++    PortMenuModern_Publish(&st);
++}
++#endif
++
+ void DuelMenu_Draw(void) {
+     MFlashRef ref;
+     MFlashUv uv;
+@@ -543,6 +655,11 @@
+         }
+     }
+ #ifdef PORT
++    if (!sTagHome && PortMenuModern_On()) {
++        DuelMenu_PortModern(flash);
++    }
++#endif
++#ifdef PORT
+     {   /* widescreen menus: the movie's own shapes, the bodies of its windows, with their rows: the window of modes
+            against the left edge under its plate, the battle settings' in the middle (port/src/gs_marker.c). The
+            last of the two that was open is kept while the menu is back at its plates (its window going away). */
+@@ -571,6 +688,10 @@
+         Ps_PageSet();Ps_SetShift(0);
+         Ps_Sprite(TBO_TAG_LOGO,Ps_Left()+4,4,Ps_Left()+189,76,0,0,1,1,PS_PLAIN,0x80);
+     } else if(DM->level==DUEL_LEVEL_TYPE&&DM->sel[DUEL_LEVEL_TYPE]==3&&DuelMenu_TagAvailable()){
++        if(PortMenuModern_Holding()){
++            PortMenuModern_Desc(PortMenuModern_Tr("Configura un combate local de Tag Team.","Create a local Tag Team battle with CPU fighters."));
++            PortMenuModern_Release();
++        }else
+         TagMenu_Message("Create a local Tag Team battle with CPU fighters.");
+     } else
+ #endif
+--- a/src/menu/menu_w_c.c
++++ b/src/menu/menu_w_c.c
+@@ -2,6 +2,9 @@
+ #include "menu/menu_x.h"
+ #include "sys/pad.h"
+ #ifdef PORT
++#include "../../port/src/gs/menu_modern.h"
++#endif
++#ifdef PORT
+ extern void Port_MenuPage(int screen); /* port/src/gs_marker.c: widescreen menus */
+ extern void Port_MenuFill(int on);
+ #endif
+@@ -282,6 +285,16 @@
+ #else
+     Sprite_DrawPicture(m->bg, 0, 0, 0x80);
+ #endif
++#ifdef PORT
++    {   /* the modern menu (port/src/gs/menu_modern.c) */
++        PortMenuState st;
++        PortMenuModern_Begin(&st, "MEN\xc3\x9a PRINCIPAL", "MAIN MENU", "Evoluci\xc3\xb3n Z", "Evolution Z");
++        PortMenuModern_Row(&st, "Personalizar", "Customize", NULL);
++        PortMenuModern_Row(&st, "Tienda", "Shop", NULL);
++        PortMenuModern_Row(&st, "Explicaci\xc3\xb3n", "Explanation", NULL);
++        PortModern_Plates(&m->flash[0], 1, 1, &st, m->cursor, m->flags & EVOTOP_LEAVING);
++    }
++#endif
+     for (i = 0; i < EVOTOP_FLASH_NUM; i++) {
+         Flash_Draw(&m->flash[i]);
+     }
+--- a/src/menu/menu_z_c.c
++++ b/src/menu/menu_z_c.c
+@@ -1,6 +1,9 @@
+ #include "common.h"
+ #include "menu/menu_z.h"
+ #ifdef PORT
++#include "../../port/src/gs/menu_modern.h"
++#endif
++#ifdef PORT
+ extern void Port_MenuPage(int screen); /* port/src/gs_marker.c: widescreen menus */
+ extern void Port_MenuFill(int on);
+ #endif
+@@ -268,6 +271,16 @@
+     DcMenu_AnimBg(menu);
+     DcMenu_DrawPlates(flash);
+ #ifdef PORT
++    {   /* the modern menu (port/src/gs/menu_modern.c) */
++        PortMenuState st;
++        PortMenuModern_Begin(&st, "MEN\xc3\x9a PRINCIPAL", "MAIN MENU", "Palacio de Baba", "Baba's Palace");
++        PortMenuModern_Row(&st, "Invocar Luchador", "Summon Fighter", NULL);
++        PortMenuModern_Row(&st, "Lista de Luchadores", "Fighter List", NULL);
++        PortMenuModern_Row(&st, "Ver Batallas", "Watch Battles", NULL);
++        PortModern_Plates(flash, 1, 1, &st, menu->cursor, menu->flags & DCMENU_LEAVING);
++    }
++#endif
++#ifdef PORT
+     Port_MenuPage(43); /* widescreen menus: this screen's page, its backdrop filling the width */
+     Port_MenuFill(1);
+     Sprite_DrawPicture(menu->view.bg, 0, 0, 0x80);
+--- a/src/menu/menu_p_c.c
++++ b/src/menu/menu_p_c.c
+@@ -2,6 +2,9 @@
+ #include "menu/menu_p.h"
+ #include "sys/pad.h"
+ #ifdef PORT
++#include "../../port/src/gs/menu_modern.h"
++#endif
++#ifdef PORT
+ extern void Port_MenuPage(int screen); /* port/src/gs_marker.c: widescreen menus */
+ extern void Port_MenuFill(int on);
+ #endif
+@@ -176,6 +179,22 @@
+         Flash_FindLabel(flash, name, "mc_menu_text_on", &ref);
+         Flash_ClipSetUv(flash, &ref, &uv);
+     }
++#ifdef PORT
++    {   /* the modern menu (port/src/gs/menu_modern.c) */
++        PortMenuState st;
++        PortMenuModern_Begin(&st, "MEN\xc3\x9a PRINCIPAL", "MAIN MENU", "Nido del Tiempo", "Ultimate Battle");
++        PortMenuModern_Row(&st, "Modo H\xc3\xa9roe", "Sim Dragon", NULL);
++        PortMenuModern_Row(&st, "Misi\xc3\xb3n Paralela", "Mission 100", NULL);
++        if (gUbMenuPlate3Open) {
++            PortMenuModern_Row(&st, "Supervivencia", "Survival", NULL);
++        } else {
++            PortMenuModern_Row(&st, "? ? ?", "? ? ?", NULL);
++            st.dim |= 4;
++        }
++        PortMenuModern_Row(&st, "Desaf\xc3\xados", "Challenges", NULL);
++        PortModern_Plates(flash, 1, 1, &st, gUbMenu->cur[0], gUbMenu->flags & UBMENU_LEAVING);
++    }
++#endif
+     for (i = 0; i < UBMENU_FLASH_NUM; i++) {
+         Flash_Draw(&gUbMenu->flash[i]);
+     }
+--- a/src/menu/menu_h_d.c
++++ b/src/menu/menu_h_d.c
+@@ -3,6 +3,10 @@
+ #include "menu/menu_i.h"
+ #include "sys/pad.h"
+ #ifdef PORT
++#include <stdio.h>
++#include "../../port/src/gs/menu_modern.h"
++#endif
++#ifdef PORT
+ extern void Port_MenuPage(int screen); /* port/src/gs_marker.c: widescreen menus */
+ extern void Port_MenuFill(int on);
+ #endif
+@@ -839,6 +843,51 @@
+     Train_DrawGuides();
+     Train_DrawBg();
+     Train_DrawTitle();
++#ifdef PORT
++    {   /* the modern menu (port/src/gs/menu_modern.c): the top menu, the classes and the lesson list */
++        static const char *const kClassEs[3] = {"Clase 1", "Clase 2", "Clase 3"};
++        static const char *const kClassEn[3] = {"Class 1", "Class 2", "Class 3"};
++        PortMenuState st;
++        s32 lv = gTrain->level, cls = gTrain->sel[1], cur = 0, k, n;
++        char name[44], value[28];
++        cls = cls < 0 || cls >= TRAIN_CLASS_NUM ? 0 : cls;
++        if (lv == TRAIN_LV_TOP) {
++            PortMenuModern_Begin(&st, "MEN\xc3\x9a PRINCIPAL", "MAIN MENU", "Entrenamiento", "Training");
++            PortMenuModern_Row(&st, "Pr\xc3\xa1" "ctica Libre", "Free Practice", NULL);
++            PortMenuModern_Row(&st, "Tutorial", "Tutorial", NULL);
++            cur = gTrain->sel[0];
++        } else if (lv == TRAIN_LV_CLASS) {
++            PortMenuModern_Begin(&st, "ENTRENAMIENTO", "TRAINING", "Tutorial", "Tutorial");
++            for (k = 0; k < TRAIN_CLASS_NUM; k++) {
++                s32 c = 0, j;
++                for (j = 0; j < gTrain->count[k] && j < 15; j++) {
++                    c += (gSaveTrain->trainClear[k] >> j) & 1;
++                }
++                sprintf(value, "%d / %d", c, gTrain->count[k]);
++                PortMenuModern_Row(&st, kClassEs[k], kClassEn[k], value);
++            }
++            cur = cls;
++        } else if (lv == TRAIN_LV_LESSON) {
++            PortMenuModern_Begin(&st, "TUTORIAL", "TUTORIAL", kClassEs[cls], kClassEn[cls]);
++            n = gTrain->count[cls] < PORT_MENU_ITEMS ? gTrain->count[cls] : PORT_MENU_ITEMS;
++            for (k = 0; k < n; k++) {
++                Port_TextLineUtf8(gTrain->text, gTrain->nameLine[cls][k], name, sizeof(name));
++                if (name[0] == '\0') {
++                    sprintf(name, PortMenuModern_Tr("Lecci\xc3\xb3n %d", "Lesson %d"), k + 1);
++                }
++                PortMenuModern_Row(&st, name, name,
++                                   (gSaveTrain->trainClear[cls] >> k) & 1 ? PortMenuModern_Tr("Superada", "Cleared") : "");
++            }
++            cur = gTrain->top + gTrain->row;
++        }
++        PortModern_Plates(&gTrain->flash[0], lv <= TRAIN_LV_LESSON, 1, &st, cur, gTrain->flags & TRAIN_LEAVING);
++        if (lv <= TRAIN_LV_LESSON && PortMenuModern_Holding()) {
++            Flash_PortHidePrefix(&gTrain->flash[0], "mc_ss_speace", 1);
++        } else {
++            Flash_PortHidePrefix(&gTrain->flash[0], "mc_ss_speace", 0);
++        }
++    }
++#endif
+     for (; i < TRAIN_FLASH_NUM; i++) {
+         Flash_Draw(&gTrain->flash[i]);
+     }
+--- a/src/menu/menu_b_d.c
++++ b/src/menu/menu_b_d.c
+@@ -4,6 +4,9 @@
+ #include "sys/pad.h"
+ #include "sys/save.h"
+ #ifdef PORT
++#include "../../port/src/gs/menu_modern.h"
++#endif
++#ifdef PORT
+ #include <stdlib.h>
+ #include "story_audit.inc"
+ extern void Port_MenuPage(int screen); /* port/src/gs_marker.c: widescreen menus */
+@@ -516,6 +519,29 @@
+         }
+     }
+ 
++#ifdef PORT
++    {   /* the modern menu (port/src/gs/menu_modern.c): the top menu and the level; the sagas' pictures stay the game's */
++        static const char *const kLvEs[3] = {"F\xc3\xa1" "cil", "Normal", "Dif\xc3\xad" "cil"};
++        static const char *const kLvEn[3] = {"Easy", "Normal", "Hard"};
++        PortMenuState st;
++        s32 focus = gHistSel->focus, on = (focus == 0 || focus == 2) && !(gHistSel->flags & HISTSEL_CHOSEN), lv = MSAVE->level;
++        char value[28];
++        lv = lv < 0 || lv > 2 ? 1 : lv;
++        if (focus == 2) {
++            PortMenuModern_Begin(&st, "HISTORIA DRAG\xc3\x93N", "DRAGON HISTORY", "Dificultad", "Difficulty");
++            for (i = 0; i < 3; i++) {
++                PortMenuModern_Row(&st, kLvEs[i], kLvEn[i], NULL);
++            }
++        } else {
++            PortMenuModern_Begin(&st, "MEN\xc3\x9a PRINCIPAL", "MAIN MENU", "Historia Drag\xc3\xb3n", "Dragon History");
++            sprintf(value, "%d %%", gHistSel->percent);
++            PortMenuModern_Row(&st, "Selec. Escenario", "Choose Scenario", value);
++            PortMenuModern_Row(&st, "Selec. Dificultad", "Choose Difficulty", PortMenuModern_Tr(kLvEs[lv], kLvEn[lv]));
++        }
++        Flash_PortHidePrefix(flash, "mc_level_plate", on && PortMenuModern_On());
++        PortModern_Plates(flash, on, 0 /* (its timeline's shapes are the scenery) */, &st, gHistSel->cursor[focus == 2 ? 2 : 0], gHistSel->flags & HISTSEL_LEAVING);
++    }
++#endif
+     for (i = 0; i < HISTSEL_FLASH_NUM; i++) {
+         Flash_Draw(&gHistSel->flash[i]);
+     }
+--- a/src/menu/menu_x_c.c
++++ b/src/menu/menu_x_c.c
+@@ -9,6 +9,9 @@
+ #include "sys/pad.h"
+ #include "sys/save.h"
+ #ifdef PORT
++#include "../../port/src/gs/menu_modern.h"
++#endif
++#ifdef PORT
+ extern void Port_MenuPage(int screen); /* port/src/gs_marker.c: widescreen menus */
+ extern void Port_MenuFill(int on);
+ #endif
+@@ -1983,6 +1986,26 @@
+         Flash_ClipSetFlags(flash, &ref, 2, 0);
+     }
+ 
++#ifdef PORT
++    {   /* the modern menu (port/src/gs/menu_modern.c): the top page; the screen, sound and controller pages stay the
++           game's */
++        PortMenuState st;
++        s32 top = gOption->page == 0 && (gOption->state == OPT_ST_TOP || gOption->state == OPT_ITEM_SAVE) &&
++                  !gOption->mcBusy && gOption->cursor >= OPT_ITEM_SAVE && gOption->cursor <= OPT_ITEM_EXIT;
++        PortMenuModern_Begin(&st, "MEN\xc3\x9a PRINCIPAL", "MAIN MENU", "Opciones", "Options");
++        PortMenuModern_Row(&st, "Guardar / Cargar", "Save / Load",
++                           gOption->state == OPT_ITEM_SAVE ? PortMenuModern_Tr(gOption->value ? "Cargar" : "Guardar",
++                                                                               gOption->value ? "Load" : "Save")
++                                                           : NULL);
++        PortMenuModern_Row(&st, "Pantalla", "Screen", NULL);
++        PortMenuModern_Row(&st, "Sonido", "Sound", NULL);
++        PortMenuModern_Row(&st, "Mando", "Controller", NULL);
++        PortMenuModern_Row(&st, "Salir", "Exit", NULL);
++        st.edit = gOption->state == OPT_ITEM_SAVE ? 2 : 0; /* (left and right change it) */
++        Flash_PortHidePrefix(flash, "mc_bottom_plate", top && PortMenuModern_On());
++        PortModern_Plates(flash, top, 1, &st, gOption->cursor - OPT_ITEM_SAVE, 0);
++    }
++#endif
+     for (i = 0; i < OPTION_FLASH_NUM; i++) {
+         Flash_Draw(&gOption->flash[i]);
+     }
+--- a/src/menu/menu_j_b.c
++++ b/src/menu/menu_j_b.c
+@@ -3,6 +3,9 @@
+ #include "sys/pad.h"
+ #include "sys/save.h"
+ #ifdef PORT
++#include "../../port/src/gs/menu_modern.h"
++#endif
++#ifdef PORT
+ extern void Port_MenuPage(int screen); /* port/src/gs_marker.c: widescreen menus */
+ extern void Port_MenuFill(int on);
+ #endif
+@@ -303,6 +306,45 @@
+         Flash_FindLabel(flash, NULL, name, &ref);
+         Flash_ClipSetUv(flash, &ref, &uv);
+     }
++#ifdef PORT
++    {   /* the modern menu (port/src/gs/menu_modern.c): the top menu, the tournaments and the level; the guide's
++           introduction, the tournament's description and the entrants stay the game's. The clock stays. */
++        static const char *const kTourEs[5] = {"Tenkaichi Budokai", "Torneo Gal\xc3\xa1" "ctico", "Juegos de Cell",
++                                               "Torneo del M\xc3\xa1s All\xc3\xa1", "Torneo de la Fuerza"};
++        static const char *const kTourEn[5] = {"Tenkaichi Budokai", "Galactic Tournament", "Cell Games",
++                                               "Other World Tournament", "Tournament of Power"};
++        static const char *const kLvEs[3] = {"Novato", "Avanzado", "Experto"};
++        static const char *const kLvEn[3] = {"Novice", "Advanced", "Expert"};
++        PortMenuState st;
++        s32 lv = gTourMenu->level, glory = gTourMenu->cursor[TOURMENU_LV_TOP] != 1, k;
++        s32 on = (gTourMenu->flags & TOURMENU_STARTED) &&
++                 (lv == TOURMENU_LV_TOP || lv == TOURMENU_LV_TOUR || lv == TOURMENU_LV_LEVEL);
++        if (lv == TOURMENU_LV_TOUR) {
++            PortMenuModern_Begin(&st, "GIRA MUNDIAL", "WORLD TOUR", glory ? "Por Gloria" : "Por Diversi\xc3\xb3n",
++                                 glory ? "For Glory" : "For Fun");
++            for (k = 0; k < TOUR_NUM && k < 5; k++) {
++                PortMenuModern_Row(&st, kTourEs[k], kTourEn[k], NULL);
++                if (glory && !(gSaveData->unkA08 & (s32)(1U << k))) {
++                    st.dim |= 1u << k;
++                }
++            }
++        } else if (lv == TOURMENU_LV_LEVEL) {
++            k = gTourMenu->cursor[TOURMENU_LV_TOUR];
++            k = k < 0 || k > 4 ? 0 : k;
++            PortMenuModern_Begin(&st, "GIRA MUNDIAL", "WORLD TOUR", kTourEs[k], kTourEn[k]);
++            for (k = 0; k < 3; k++) {
++                PortMenuModern_Row(&st, kLvEs[k], kLvEn[k], NULL);
++            }
++        } else {
++            PortMenuModern_Begin(&st, "MEN\xc3\x9a PRINCIPAL", "MAIN MENU", "Gira Mundial", "World Tour");
++            PortMenuModern_Row(&st, "Por Gloria", "For Glory", NULL);
++            PortMenuModern_Row(&st, "Por Diversi\xc3\xb3n", "For Fun", NULL);
++        }
++        Flash_PortHidePrefix(flash, "mc_taikai_plate", on && PortMenuModern_On());
++        PortModern_Plates(flash, on, 0, &st, gTourMenu->cursor[lv >= 0 && lv < TOURMENU_LV_MAX ? lv : 0],
++                          gTourMenu->flags & TOURMENU_LEAVING);
++    }
++#endif
+     for (i = 0; i < TOURMENU_FLASH_NUM; i++) {
+         Flash_Draw(&gTourMenu->flash[i]);
+     }

@@ -38,7 +38,18 @@ typedef struct Part {
 typedef struct PakFile {
     void *dev;   /* the device's own file, open on the volume */
     uint32_t off, size, pos;
+    int part, vol;
 } PakFile;
+
+/* Volumes kept open (BT4_PAK_KEEP, on unless =0): a closed file's device file waits here for the next file of the
+   same volume instead of being closed. Opening a pack volume on the SD card costs milliseconds, and the game opens
+   a voice line or a streamed effect three or four times on its own thread when it starts it (snd_adx.c: the file,
+   its header for its length, the format check): in the heavy demo those were among the 70-250 ms frames (task 6.5).
+   The same bytes are read: every read seeks first (pak_read). */
+#define KEEP 8
+static struct { void *dev; int part, vol; } sKeep[KEEP];
+static int sKeepOn = -1;
+static unsigned sKeepHits, sKeepOpens;
 
 static devoptab_t sDev;          /* the wrapper, under the name "fs" */
 static const devoptab_t *sOrig;  /* the device it wraps */
@@ -172,10 +183,34 @@ static int pak_open(struct _reent *r, void *fileStruct, const char *path, int fl
         r->_errno = ENOMEM;
         return -1;
     }
-    if (sOrig->open_r(r, f->dev, sPart[part].path[e[0]], O_RDONLY, 0) == -1) {
-        free(f->dev);
-        free(f);
-        return -1;
+    f->part = part;
+    f->vol = (int)e[0];
+    if (sKeepOn < 0) {
+        sKeepOn = getenv("BT4_PAK_KEEP") == NULL || atoi(getenv("BT4_PAK_KEEP")) != 0;
+    }
+    {
+        void *kept = NULL;
+        OSLockMutex(&sLock);
+        for (i = 0; sKeepOn && i < KEEP; i++) {
+            if (sKeep[i].dev != NULL && sKeep[i].part == part && sKeep[i].vol == f->vol) {
+                kept = sKeep[i].dev;
+                sKeep[i].dev = NULL;
+                sKeepHits++;
+                break;
+            }
+        }
+        if (kept == NULL) {
+            sKeepOpens++;
+        }
+        OSUnlockMutex(&sLock);
+        if (kept != NULL) {
+            free(f->dev);
+            f->dev = kept;
+        } else if (sOrig->open_r(r, f->dev, sPart[part].path[e[0]], O_RDONLY, 0) == -1) {
+            free(f->dev);
+            free(f);
+            return -1;
+        }
     }
     f->off = e[1];
     f->size = e[2];
@@ -206,6 +241,25 @@ static int pak_close(struct _reent *r, void *fd)
             __sync_bool_compare_and_swap(&sLogFd[i], fd, NULL);
         }
         return sOrig->close_r(r, fd);
+    }
+    if (sKeepOn > 0) {
+        OSLockMutex(&sLock);
+        for (i = 0; i < KEEP && sKeep[i].dev != NULL; i++) {
+        }
+        if (i < KEEP) {
+            sKeep[i].dev = f->dev;
+            sKeep[i].part = f->part;
+            sKeep[i].vol = f->vol;
+            if (((sKeepHits + sKeepOpens) & 1023) == 0) {
+                OSReport("pak_rt: %u opens of pack files: %u from the kept ones, %u opened\n", sKeepHits + sKeepOpens,
+                         sKeepHits, sKeepOpens);
+            }
+        }
+        OSUnlockMutex(&sLock);
+        if (i < KEEP) {
+            free(f);
+            return 0;
+        }
     }
     ret = sOrig->close_r(r, f->dev);
     free(f->dev);

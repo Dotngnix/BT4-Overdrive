@@ -18,6 +18,12 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.expanduser("~/.cache/wpl/bt4")
 
 
+def head(f):
+    """the file as the decomp's commit has it; empty for a file the patches add"""
+    r = subprocess.run(["git", "-C", ROOT, "show", "HEAD:" + f], capture_output=True)
+    return r.stdout if r.returncode == 0 else b""
+
+
 def main(argv):
     if "--" not in argv or len(argv) < 4:
         print(__doc__)
@@ -30,7 +36,7 @@ def main(argv):
     body = b""
     with tempfile.TemporaryDirectory() as t:
         for f in files:
-            base = subprocess.run(["git", "-C", ROOT, "show", "HEAD:" + f], capture_output=True, check=True).stdout
+            base = head(f)
             a = os.path.join(t, "a", f)
             os.makedirs(os.path.dirname(a), exist_ok=True)
             open(a, "wb").write(base)
@@ -58,7 +64,7 @@ def main(argv):
         for f in files:
             a = os.path.join(t, f)
             os.makedirs(os.path.dirname(a), exist_ok=True)
-            open(a, "wb").write(subprocess.run(["git", "-C", ROOT, "show", "HEAD:" + f], capture_output=True, check=True).stdout)
+            open(a, "wb").write(head(f))
         for p in patches + [out_path]:
             touched = [l.split()[1][2:] for l in open(p, errors="replace") if l.startswith("+++ ")]
             if any(f in touched for f in files):

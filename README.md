@@ -27,6 +27,7 @@ Wii U, a partir de la decompilación en C del juego.
 |---|---|
 | 📺 **Imagen** | Sale a la resolución de la tele (1080p), con pantalla ancha |
 | 🔤 **HUD moderno** | Barras, contadores y textos nítidos, dibujados a resolución completa |
+| 🧭 **Menús nuevos** | Menú principal y submenús (Duelo, Historia Dragón, Gira Mundial, Opciones…) rediseñados, nítidos y más fluidos *(en el código fuente; llegan en la próxima versión descargable)* |
 | 🎮 **GamePad** | Se juega con el mando de la Wii U; el botón HOME funciona |
 | ⚡ **Rendimiento** | ~28 imágenes por segundo en las peleas más pesadas (se sigue mejorando) |
 
@@ -97,6 +98,7 @@ SD:/
 | Botón | Acción |
 |---|---|
 | GamePad | Se juega igual que con el mando de PS2 |
+| **B** / **X** (menús nuevos) | Aceptar / Volver |
 | **HOME** | Menú HOME de la consola: desde ahí vuelves al juego o lo cierras |
 
 ---
@@ -135,8 +137,8 @@ abre un [issue](../../issues) contando en qué momento ocurre.
 
 - ✅ Se juega en la **Wii U real**: menús, peleas, modo historia, HOME y salida.
 - ⚡ ~28 imágenes/s en las peleas pesadas; el objetivo es **30 estables**.
-- 🚧 Algunos escenarios grandes (ciudad, Namek, mapa destruido) y los menús van más lentos: es lo próximo
-  que se optimiza.
+- 🧭 Menús nuevos en el código: el menú principal pasa de ~31 a ~43 imágenes/s y el de Duelo de ~28 a ~45 en la consola.
+- 🚧 Algunos escenarios grandes (ciudad, Namek, mapa destruido) van más lentos: es lo próximo que se optimiza.
 - 💿 Solo la versión **B14 Rev2 LATINO** del disco.
 
 ---
