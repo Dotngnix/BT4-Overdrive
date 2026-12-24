@@ -561,7 +561,7 @@ static void env_file(void)
 
 static void env_read(const char *path)
 {
-    char line[256];
+    char line[2048];
     FILE *f = fopen(path, "r");
     while (f != NULL && fgets(line, sizeof line, f) != NULL) {
         char *eq = strchr(line, '='), *end = line + strcspn(line, "\r\n");

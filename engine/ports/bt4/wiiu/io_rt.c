@@ -562,7 +562,7 @@ static void options_set(int open, int slot, OSTime now)
     }
     if (open) {
         sOptCur = 0;
-        if (Port_FightRunning()) {
+        if (getenv("BT4_OPT_NO_PAUSE") == NULL && Port_FightRunning()) { /* (set: recordings of CPU against CPU) */
             sOptPause[slot] = now + (OSTime)OSMillisecondsToTicks(150);
         }
     } else {
@@ -634,6 +634,7 @@ typedef struct {
     uint32_t held;     /* down now (one of the two, or none) */
     OSTime since, tap; /* since when; until when a short tap is given */
     uint32_t tapped;
+    int given;         /* `held` has reached the game */
 } Combo;
 
 static uint32_t combo_filter(Combo *c, uint32_t buttons, OSTime now, int slot)
@@ -651,14 +652,17 @@ static uint32_t combo_filter(Combo *c, uint32_t buttons, OSTime now, int slot)
         c->combo = down != 0;
     } else {
         if (down != c->held) {
-            if (c->held != 0 && now - c->since < wait) {
+            /* (never given: let go of before 80 ms, or after them but before a read saw it) */
+            if (c->held != 0 && !c->given) {
                 c->tapped = c->held;
                 c->tap = now + wait;
             }
             c->held = down;
             c->since = now;
+            c->given = 0;
         }
         out = down != 0 && now - c->since >= wait ? down : 0;
+        c->given |= out != 0;
         if (c->tapped != 0) {
             if (now < c->tap) {
                 out |= c->tapped;
