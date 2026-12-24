@@ -451,8 +451,63 @@ static void pad_read_real(int slot)
     }
 }
 
+/* + and - together (START and SELECT) show or hide the frames-per-second counter (hud_gx2.inc), once a press, and the game sees
+   neither until both are let go. As two fingers never land on the same instant, one of them alone reaches the game 80 ms
+   late (a shorter tap: whole, after it), or the first would have opened the pause menu. */
+static volatile int sFpsOn = -1;
+
+int iort_fps_on(void)
+{
+    if (sFpsOn < 0) {
+        sFpsOn = getenv("BT4_FPS") == NULL || atoi(getenv("BT4_FPS")) != 0;
+    }
+    return sFpsOn;
+}
+
+typedef struct {
+    int combo;         /* both were down: nothing until neither is */
+    uint32_t held;     /* down now (one of the two, or none) */
+    OSTime since, tap; /* since when; until when a short tap is given */
+    uint32_t tapped;
+} Combo;
+
+static uint32_t combo_filter(Combo *c, uint32_t buttons, OSTime now)
+{
+    const uint32_t both = BIT(B_START) | BIT(B_BACK), down = buttons & both;
+    const OSTime wait = (OSTime)OSMillisecondsToTicks(80);
+    uint32_t out = 0;
+    if (down == both) {
+        if (!c->combo) {
+            sFpsOn = !iort_fps_on();
+        }
+        c->combo = 1;
+        c->held = c->tapped = 0;
+    } else if (c->combo) {
+        c->combo = down != 0;
+    } else {
+        if (down != c->held) {
+            if (c->held != 0 && now - c->since < wait) {
+                c->tapped = c->held;
+                c->tap = now + wait;
+            }
+            c->held = down;
+            c->since = now;
+        }
+        out = down != 0 && now - c->since >= wait ? down : 0;
+        if (c->tapped != 0) {
+            if (now < c->tap) {
+                out |= c->tapped;
+            } else {
+                c->tapped = 0;
+            }
+        }
+    }
+    return (buttons & ~both) | out;
+}
+
 static void pad_read(int slot)
 {
+    static Combo combo[IORT_PADS];
     if (sScriptOn < 0) {
         script_load();
     }
@@ -461,6 +516,7 @@ static void pad_read(int slot)
     if (slot == 1 && sScriptOn) {
         script_apply(&sPad[slot]);
     }
+    sPad[slot].buttons = combo_filter(&combo[slot], sPad[slot].buttons, OSGetSystemTime());
 }
 
 int iort_pad_kind(int slot)

@@ -433,6 +433,10 @@ static void menu_append(int target)
     wasOn = 1;
     if (st.leaving && leftAt < 0.0f) {
         leftAt = now;
+    } else if (!st.leaving && leftAt >= 0.0f) {
+        /* the next menu came with no picture in between (a quick load): it comes in, not stays faded out as the last one */
+        leftAt = -1.0f;
+        shownAt = now;
     }
     dt = dt > 0.1f ? 0.1f : dt;
     lang = st.english ? 1 : 0;
@@ -486,6 +490,7 @@ static void menu_append(int target)
                   u_rgba(255, 255, 255, slide), 4.0f);
     } else {
         u_text("DRAGON BALL Z  ·  BUDOKAI TENKAICHI 4", MM_X, 52.0f, MF_ITEM, 24.0f, 3.0f, 0, u_rgba(255, 200, 90, 0.95f));
+        u_text_sh("Ported by @Dotngnix · GitHub", sUW - 96.0f, 48.0f, MF_ITEM, 34.0f, 1.0f, 2, u_rgba(255, 255, 255, 1.0f), 3.0f);
         u_text_sh(lang ? "MAIN MENU" : "MENÚ PRINCIPAL", MM_X, 78.0f, MF_TITLE, 84.0f, 2.0f, 0, u_rgba(255, 255, 255, 1.0f), 4.0f);
     }
     u_rect(MM_X, 188.0f, MM_X + 120.0f, 194.0f, u_rgba(255, 140, 30, 1.0f));

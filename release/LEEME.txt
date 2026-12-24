@@ -37,8 +37,8 @@ INSTALACION
 Truco: tambien puedes arrastrar la ISO encima del instalador.
 
 
-SI YA TENIAS LA VERSION 1.0
----------------------------
+SI YA TENIAS UNA VERSION ANTERIOR
+---------------------------------
 No hace falta repetir todo: copia la carpeta "files" de este
 paquete sobre la raiz de la SD y acepta reemplazar. Tus partidas
 y los datos del juego no se tocan.
@@ -56,6 +56,7 @@ CONTROLES
 ---------
 - Se juega con el GamePad de Wii U. Los avisos del juego muestran
   sus botones. En los menus: B acepta y X vuelve.
+- + y - a la vez muestran u ocultan el contador de FPS.
 - Boton HOME: abre el menu HOME de la consola; desde ahi vuelves
   al juego o lo cierras.
 

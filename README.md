@@ -28,7 +28,7 @@ Wii U, a partir de la decompilación en C del juego.
 | 📺 **Imagen** | Sale a la resolución de la tele (1080p), con pantalla ancha |
 | 🔤 **HUD moderno** | Barras, contadores y textos nítidos, dibujados a resolución completa |
 | 🧭 **Menús nuevos** | Menú principal y submenús (Duelo, Historia Dragón, Gira Mundial, Opciones…) rediseñados, nítidos y más fluidos |
-| 🎮 **GamePad** | Se juega con el mando de la Wii U y los avisos muestran **sus botones** (A, B, X, Y, L, R, ZL, ZR); el botón HOME funciona |
+| 🎮 **GamePad** | Se juega con el mando de la Wii U y los avisos muestran **sus botones** (A, B, X, Y, L, R, ZL, ZR); el botón HOME funciona; **+ y −** a la vez muestran u ocultan los FPS |
 | ⚡ **Rendimiento** | ~29 imágenes por segundo de media en las peleas del modo historia (se sigue mejorando) |
 
 > [!IMPORTANT]

@@ -326,7 +326,7 @@ static void hud_append(int target)
     }
 }
 
-/* The frames-per-second counter (BT4_FPS=0 turns it off): pictures shown in the last whole second, top left, as
+/* The frames-per-second counter (+ and - together turn it on and off: io_rt.c; BT4_FPS=0: off at the start): pictures shown in the last whole second, top left, as
    seven-segment digits made of quads (this renderer has no text yet). A dozen quads a frame. */
 static void fps_rect(float x, float y, float w, float h, unsigned c)
 {
@@ -350,13 +350,10 @@ static void fps_digit(float x, float y, int d, unsigned c)
 
 static void fps_overlay(int target)
 {
-    static int on = -1;
+    extern int iort_fps_on(void);
     int fps, n = 0, k, dig[3];
     unsigned col;
-    if (on < 0) {
-        on = getenv("BT4_FPS") == NULL || atoi(getenv("BT4_FPS")) != 0;
-    }
-    if (!on || target < 0 || gsDrawCount + 2 >= MAX_DRAWS || gsVertCount + 200 >= MAX_VERTS) {
+    if (!iort_fps_on() || target < 0 || gsDrawCount + 2 >= MAX_DRAWS || gsVertCount + 200 >= MAX_VERTS) {
         return;
     }
     fps = gx2rt_fps();
