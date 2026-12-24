@@ -12,7 +12,8 @@
  * Colours: 0xRRGGBBAA; an untextured GS draw takes the colour as it is and the alpha in the GS's scale
  * (0x80 = opaque), so the alpha is halved.
  *
- * Not drawn yet (counted once in err.txt): text, images and portraits.
+ * Text is drawn over all the shapes, with the menus' letters (mods_menu.inc). Not drawn yet (counted once in err.txt):
+ * images and portraits.
  */
 #include "mods.h"
 
@@ -41,6 +42,7 @@ static float hud_sqrt(float v)
 }
 
 static ModsHud sHud;
+static void hud_mods_text(void); /* mods_menu.inc */
 static float sHx, sHy;               /* HUD units -> GS pixels */
 static uint32_t sHudVtx0;            /* the first vertex of the draw being filled (it was named sHudFirst, the
                                          same static as gs_gx2.c's first HUD draw: one variable for both) */
@@ -215,7 +217,7 @@ static void hud_clip(int on, float x0, float y0, float x1, float y1)
 static void hud_append(int target)
 {
     static unsigned told;
-    int i;
+    int i, texts = 0;
     unsigned skipped = 0;
     static int draw = -1; /* BT4_HUD_DRAW=0: the scripts run, nothing of theirs is drawn (to measure) */
     if (draw < 0) {
@@ -308,6 +310,8 @@ static void hud_append(int target)
             hud_clip(0, 0, 0, 0, 0);
             break;
         case MODS_CMD_TEXT:
+            texts++;
+            break;
         case MODS_CMD_IMAGE:
         case MODS_CMD_PORTRAIT:
             skipped |= 1u << c->kind;
@@ -319,14 +323,17 @@ static void hud_append(int target)
 #undef X
 #undef Y
     (void)hud_alpha;
-    hud_flush();
+    hud_clip(0, 0, 0, 0, 0);
+    if (texts) {
+        hud_mods_text();
+    }
     if ((skipped & ~told) != 0) {
         told |= skipped;
-        fprintf(stderr, "bt3: gx2: mods' HUD: text, images and portraits are not drawn yet (kinds %08X)\n", skipped);
+        fprintf(stderr, "bt3: gx2: mods' HUD: images and portraits are not drawn yet (kinds %08X)\n", skipped);
     }
 }
 
-/* The frames-per-second counter (+ and - together turn it on and off: io_rt.c; BT4_FPS=0: off at the start): pictures shown in the last whole second, top left, as
+/* The frames-per-second counter (turned on and off in the options, options_menu.inc; BT4_FPS=1: on at the start): pictures shown in the last whole second, top left, as
    seven-segment digits made of quads (this renderer has no text yet). A dozen quads a frame. */
 static void fps_rect(float x, float y, float w, float h, unsigned c)
 {

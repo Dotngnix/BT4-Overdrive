@@ -166,7 +166,7 @@ typedef struct UText {
     unsigned col;
     float shadow; /* a dark copy this many units down and right, under it (0: none) */
 } UText;
-#define UTEXT_MAX 64
+#define UTEXT_MAX 160 /* (the team select's grid has a number on each cell) */
 static UText sUText[UTEXT_MAX];
 static int sUTextN;
 
@@ -391,6 +391,12 @@ static void mm_upper(char *out, size_t cap, const char *s)
     out[n] = '\0';
 }
 
+/* who made the port: in the main menu whatever the interface */
+static void mm_credit(void)
+{
+    u_text_sh("Ported by @Dotngnix · GitHub", sUW - 96.0f, 48.0f, MF_ITEM, 34.0f, 1.0f, 2, u_rgba(255, 255, 255, 1.0f), 3.0f);
+}
+
 static void menu_append(int target)
 {
     static PortMenuState st;
@@ -401,7 +407,7 @@ static void menu_append(int target)
     int lang, i, on, sub;
 
     lastNow = now;
-    on = target >= 0 && PortMenuModern_Read(&st) && (st.screen == 1 || st.screen == 2) && st.count > 0;
+    on = target >= 0 && PortMenuModern_Read(&st) && (st.screen == 3 || ((st.screen == 1 || st.screen == 2) && st.count > 0));
     if (on) {
         /* a screen the game stopped drawing (it left without saying so): gone after a few pictures */
         staleFrames = st.tick == lastTick ? staleFrames + 1 : 0;
@@ -467,6 +473,13 @@ static void menu_append(int target)
     hud_clip(0, 0, 0, 0, 0);
     sUA = alpha;
     sUTextN = 0;
+    if (st.screen == 3) { /* the original main menu, with the port's credit over it */
+        mm_credit();
+        hud_flush();
+        u_text_draw();
+        sUA = 1.0f;
+        return;
+    }
 
     /* the panel: dark on the left, clear by the middle; a darker band along the bottom */
     /* a solid sidebar (it also covers the dragon-ball row painted into the game's backdrop), clearing to the right */
@@ -490,7 +503,7 @@ static void menu_append(int target)
                   u_rgba(255, 255, 255, slide), 4.0f);
     } else {
         u_text("DRAGON BALL Z  ·  BUDOKAI TENKAICHI 4", MM_X, 52.0f, MF_ITEM, 24.0f, 3.0f, 0, u_rgba(255, 200, 90, 0.95f));
-        u_text_sh("Ported by @Dotngnix · GitHub", sUW - 96.0f, 48.0f, MF_ITEM, 34.0f, 1.0f, 2, u_rgba(255, 255, 255, 1.0f), 3.0f);
+        mm_credit();
         u_text_sh(lang ? "MAIN MENU" : "MENÚ PRINCIPAL", MM_X, 78.0f, MF_TITLE, 84.0f, 2.0f, 0, u_rgba(255, 255, 255, 1.0f), 4.0f);
     }
     u_rect(MM_X, 188.0f, MM_X + 120.0f, 194.0f, u_rgba(255, 140, 30, 1.0f));

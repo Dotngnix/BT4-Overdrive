@@ -1,0 +1,22 @@
+WiiU-PORT-LAB: the original main menu tells the renderer it is up: the port's credit
+is drawn over it too (menu_modern.inc)
+
+--- a/src/menu/menu_a.c
++++ b/src/menu/menu_a.c
+@@ -720,6 +720,16 @@
+         return;
+     }
+     MainMenu_PortHide(flash, 0); /* (the interface may have been changed while it was up) */
++    {   /* the original menu: the renderer adds only the port's credit */
++        static unsigned classicTick;
++        PortMenuState st;
++        memset(&st, 0, sizeof(st));
++        st.screen = 3;
++        st.fade = gColorFade.a;
++        st.leaving = (gMainMenu->flags & MAINMENU_LEAVING) != 0;
++        st.tick = ++classicTick;
++        PortMenuModern_Publish(&st);
++    }
+ #endif
+     for (i = 0; i < MAINMENU_FLASH_NUM; i++) {
+         Flash_Draw(&gMainMenu->flash[i]);

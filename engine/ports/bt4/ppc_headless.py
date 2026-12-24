@@ -370,7 +370,7 @@ class Build:
         if any(helper.match(n) for n in calls):  # (one of them would now take its arguments the wrong way)
             raise SystemExit("wiiu_fpabi.o calls a libgcc float helper: " + " ".join(n for n in calls if helper.match(n)))
         names = set(re.findall(r" T wpl_sf_(\w+)$", self.run(["llvm-nm", "--defined-only", str(fp)]).stdout, re.M))
-        hard = {"gx2_rt.o", "io_rt.o", "upload_rt.o", "wiiu_fpabi.o", "pc_plat_fastvec.o"}  # (built hard-float: units(), plat_fastvec.c)
+        hard = {"gx2_rt.o", "io_rt.o", "upload_rt.o", "vec_rt.o", "wiiu_fpabi.o", "pc_plat_fastvec.o"}  # (built hard-float: units(), plat_fastvec.c)
         if not os.environ.get("WPL_RENDER_SOFT"):
             hard |= {"gs_" + pathlib.Path(n).stem + ".o" for n in RENDER_HARD} | {"gs_gx2.o"}  # (RENDER_HARD)
 
@@ -431,13 +431,15 @@ class Build:
             if r.returncode:
                 raise SystemExit(f"gx2_rt.c:\n{r.stderr[:1500]}")
             objs = list(objs) + [o]
-            # the texture upload copy (gs_core.c's PSMCT32 rows): native, 8-byte FP loads and stores
-            o = self.out / "upload_rt.o"
-            r = self.run([str(DKP / "devkitPPC/bin/powerpc-eabi-gcc"), "-O2", "-mcpu=750", "-meabi", "-mhard-float",
-                          "-std=gnu11", "-Wall", "-c", str(HERE / "wiiu/upload_rt.c"), "-o", str(o)])
-            if r.returncode:
-                raise SystemExit(f"upload_rt.c:\n{r.stderr[:1500]}")
-            objs = list(objs) + [o]
+            # the texture upload copy (gs_core.c's PSMCT32 rows): native, 8-byte FP loads and stores; and the game's
+            # vector kernels in paired singles (vec_rt.c)
+            for n in ("upload_rt", "vec_rt"):
+                o = self.out / f"{n}.o"
+                r = self.run([str(DKP / "devkitPPC/bin/powerpc-eabi-gcc"), "-O2", "-mcpu=750", "-meabi", "-mhard-float",
+                              "-Wa,-mgekko", "-std=gnu11", "-Wall", "-c", str(HERE / f"wiiu/{n}.c"), "-o", str(o)])
+                if r.returncode:
+                    raise SystemExit(f"{n}.c:\n{r.stderr[:1500]}")
+                objs = list(objs) + [o]
             # sound (AX) and controllers (VPAD, KPAD): native and hard-float too, as WUT
             o = self.out / "io_rt.o"
             r = self.run([str(DKP / "devkitPPC/bin/powerpc-eabi-gcc"), "-O2", "-mcpu=750", "-meabi", "-mhard-float",

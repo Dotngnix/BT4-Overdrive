@@ -15,7 +15,7 @@ import sys
 import tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-ROOT = os.path.expanduser("~/.cache/wpl/bt4")
+ROOT = os.environ.get("WPL_BT4_BUILD", os.path.expanduser("~/.cache/wpl/bt4"))
 
 
 def head(f):

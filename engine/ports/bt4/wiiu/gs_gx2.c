@@ -167,6 +167,9 @@ static volatile int sFeOnCore0;        /* the HUD is being made there */
 #include "hud_gx2.inc"
 #include "hud_modern.inc"
 #include "menu_modern.inc"
+#include "select_modern.inc"
+#include "mods_menu.inc"
+#include "options_menu.inc"
 extern uint64_t SDL_GetTicksNS(void);
 
 /* the slot of a draw's constants: its own, or that of the draw it repeats (gs_draw.c GsGpu_VuRunAdd).
@@ -817,8 +820,28 @@ extern int Port_HeapProbe(int where);
 static void hud_rest(int target)
 {
     menu_append(target);   /* menu_modern.inc */
+    {   /* select_modern.inc (BT4_HUD_TIME=1: its own time, as modern_append's below) */
+        static int timeIt = -1;
+        static uint32_t n, spent, most, verts;
+        uint64_t t0;
+        uint32_t v0 = gsVertCount, us;
+        if (timeIt < 0) timeIt = getenv("BT4_HUD_TIME") != NULL;
+        t0 = timeIt ? SDL_GetTicksNS() : 0;
+        select_append(target);
+        if (timeIt && gsVertCount != v0) {
+            us = (uint32_t)((SDL_GetTicksNS() - t0) / 1000u);
+            spent += us;
+            most = us > most ? us : most;
+            verts += gsVertCount - v0;
+            if (++n == 60) {
+                fprintf(stderr, "bt4: modern select: %u us a frame on average, %u us at most, %u vertices a frame\n", spent / 60u, most, verts / 60u);
+                n = spent = most = verts = 0;
+            }
+        }
+    }
     hud_append(target);    /* the mods' HUD (hud_gx2.inc) */
     fps_overlay(target);
+    options_append(target); /* options_menu.inc: over all of it */
 }
 
 /* the most a list has needed of its arrays (gs_draw.h MAX_VERTS ...): said each time it grows by a sixteenth of them */
@@ -852,6 +875,7 @@ static void frame_end(void)
                 gGsFrame, gsDrawCount, gsVertCount + gsVuVertCount, gsTargetCount, gsTexCount, sPipeCount, gsSkipped, gsNative);
     }
     gx2rt_frame_begin();
+    sOptions = iort_options_open();
     lists_peak();
     sHudFirst = sHudEnd = gsDrawCount;
     {
@@ -865,7 +889,7 @@ static void frame_end(void)
         inPicture = v;
     }
     /* (the menus' text makes textures and the GPU's tests look at the whole list: those pictures as before) */
-    ahead = zc_active() && !inPicture && !gPortMenuMode && gGsMainFbp >= 0 && fe_ready() && getenv("BT4_GPU_PROF") == NULL &&
+    ahead = zc_active() && !inPicture && !gPortMenuMode && !sOptions && gGsMainFbp >= 0 && fe_ready() && getenv("BT4_GPU_PROF") == NULL &&
             getenv("BT4_GX2_TRACE_FRAME") == NULL && getenv("BT4_HUD_TIME") == NULL;
     if (ahead) {
         sFeTarget = GsDraw_TargetGet((uint32_t)gGsMainFbp, 0);
@@ -947,10 +971,18 @@ static void frame_end(void)
         }
         if (gx2rt_marks_on()) {
             int k = draw_kind(d) + (d->target == gpMain ? 0 : 7);
-            if (markKind >= 0 && k != markKind) {
+            int each = gx2rt_marks_on() == 2 && (!d->vu && !d->pool); /* (every 2D draw on its own) */
+            if (markKind >= 0 && (k != markKind || each)) {
                 gx2rt_mark(markKind);
             }
             markKind = k;
+            if (each) {
+                char note[96];
+                snprintf(note, sizeof note, "%u: tgt %d tex %d(%d) %u v, sc %dx%d, key %X bkey %X native %d mode %d %d %d %d", n, d->target,
+                         (int)d->tex, d->tex_is_target, d->count, d->scissor[2], d->scissor[3], (unsigned)sPipes[d->native ? 0 : d->pipeline].key,
+                         (unsigned)sPipes[d->native ? 0 : d->pipeline].bkey, d->native, (int)d->mode[0], (int)d->mode[1], (int)d->mode[2], (int)d->mode[3]);
+                gx2rt_mark_note(note);
+            }
         }
         if (gprof) {
             int k = draw_kind(d);

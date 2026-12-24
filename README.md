@@ -27,9 +27,12 @@ Wii U, a partir de la decompilación en C del juego.
 |---|---|
 | 📺 **Imagen** | Sale a la resolución de la tele (1080p), con pantalla ancha |
 | 🔤 **HUD moderno** | Barras, contadores y textos nítidos, dibujados a resolución completa |
-| 🧭 **Menús nuevos** | Menú principal y submenús (Duelo, Historia Dragón, Gira Mundial, Opciones…) rediseñados, nítidos y más fluidos |
-| 🎮 **GamePad** | Se juega con el mando de la Wii U y los avisos muestran **sus botones** (A, B, X, Y, L, R, ZL, ZR); el botón HOME funciona; **+ y −** a la vez muestran u ocultan los FPS |
-| ⚡ **Rendimiento** | ~29 imágenes por segundo de media en las peleas del modo historia (se sigue mejorando) |
+| 🧭 **Menús nuevos** | Menú principal y submenús (Duelo, Historia Dragón, Gira Mundial, Opciones…) rediseñados, nítidos y más fluidos. Puedes volver a los originales |
+| 🎮 **GamePad** | Se juega con el mando de la Wii U y los avisos muestran **sus botones** (A, B, X, Y, L, R, ZL, ZR); el botón HOME funciona |
+| ⚙️ **Opciones** | **+ y −** a la vez: contador de FPS, interfaz nueva o clásica, 6 estilos de barras de pelea, resolución, mods y «Desbloquear todo». Se guardan solas |
+| 🎥 **Mods y cámara** | Los mods Lua del port de PC: cámara con distancia, altura y zoom, lista de técnicas y aspecto anime. Los tuyos van en `bt4/mods` de la SD |
+| 🥋 **Selección de personaje** | Rediseñada, a 60 imágenes por segundo |
+| ⚡ **Rendimiento** | 30 imágenes por segundo en las peleas de historia medidas a la resolución normal, con bajadas al cargar entre peleas |
 
 > [!IMPORTANT]
 > **Este proyecto no trae el juego.** Necesitas **tu propia copia** del disco de PS2. El instalador la
@@ -160,9 +163,9 @@ abre un [issue](../../issues) contando en qué momento ocurre.
 ## 📈 Estado
 
 - ✅ Se juega en la **Wii U real**: menús, peleas, modo historia, HOME y salida.
-- ⚡ ~29 imágenes/s de media en las peleas del modo historia; el objetivo es **30 estables**.
+- ⚡ 27,9 imágenes/s de media en tres peleas del modo historia seguidas, contando las cargas entre ellas; dentro de las peleas, 30. Al 125 % de resolución, 26,5; al 150 %, 23.
 - 🧭 Menús nuevos: el menú principal pasa de ~31 a ~43 imágenes/s y el de Duelo de ~28 a ~45 en la consola.
-- 🚧 Las peleas de **Tag Team** (2 contra 2) van a 13–24 imágenes/s y algunos escenarios grandes también bajan: es lo próximo que se optimiza.
+- 🚧 Las peleas de **Tag Team** (2 contra 2) subieron de 15 a 21 imágenes/s en la pelea medida; algunos escenarios grandes también bajan. Se sigue optimizando.
 - 💿 Solo la versión **B14 Rev2 LATINO** del disco.
 
 ---

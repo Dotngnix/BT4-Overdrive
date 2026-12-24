@@ -1,0 +1,94 @@
+WiiU-PORT-LAB: the technique test: after a transformation (with BT4_TEST_TRANSFORM), and BT4_TEST_TECH_REPEAT=N against
+the CPU, how many land; the PC build has the phase's two variables
+
+--- a/port/src/headless.c
++++ b/port/src/headless.c
+@@ -314,7 +314,9 @@
+             unsigned char GAME_PTR setup = Battle_GetSetup();
+             *(int GAME_PTR)(setup + 8) = 0;
+             *(int GAME_PTR)(setup + 0xC0 + 0x208) = 0;
+-            *(int GAME_PTR)(setup + 0xC0 + 0x270 + 0x208) = 0;
++            if (getenv("BT4_TEST_TECH_REPEAT") == NULL) { /* (repeated: against the demo's CPU) */
++                *(int GAME_PTR)(setup + 0xC0 + 0x270 + 0x208) = 0;
++            }
+         }
+         story_sweep_setup();
+         printf("bt3: attract-demo battle\n");
+@@ -640,7 +642,8 @@
+     int *clock;
+     int i;
+ 
+-    if (getenv("BT4_TEST_TRANSFORM") != NULL &&
++    static int transformed; /* WiiU-PORT-LAB: BT4_TEST_TRANSFORM and BT4_TEST_TECH together: the technique of the form reached */
++    if (getenv("BT4_TEST_TRANSFORM") != NULL && !transformed &&
+         (!Port_NetSession() || (getenv("BT4_RENDER_TEST") && getenv("BT4_NET_TEST_LOOPBACK"))) &&
+         gBtlSeq != NULL && gBtlSeq->state == 3) {
+         extern unsigned char GAME_PTR BtlChar_Get(int side);
+@@ -713,6 +716,10 @@
+                 captureDone = vblanks + 15;
+                 return;
+             }
++            if (getenv("BT4_TEST_TECH") != NULL && completed >= 1) {
++                transformed = 1;
++                return;
++            }
+             exit(0);
+         }
+         if(started && vblanks-began>1500) {
+@@ -832,7 +839,8 @@
+         extern int Bt4_RunBalanceAudit(void);
+         exit(Bt4_RunBalanceAudit());
+     }
+-    if (getenv("BT4_TEST_TECH") != NULL && gBtlSeq != NULL && gBtlSeq->state == 3) {
++    if (getenv("BT4_TEST_TECH") != NULL && gBtlSeq != NULL && gBtlSeq->state == 3 &&
++        (getenv("BT4_TEST_TRANSFORM") == NULL || transformed)) {
+         extern unsigned char GAME_PTR BtlChar_Get(int side);
+         extern int GAME_PTR BtlMember_GetActiveGauge(void *chr);
+         extern int BtlAct_GetTechniqueAction(void *chr, int slot);
+@@ -887,9 +895,33 @@
+             extern int TagBattle_Count(void);
+             int fixtureActor;
+             for(fixtureActor=0;fixtureActor<TagBattle_Count();++fixtureActor)
++                if(getenv("BT4_TEST_TECH_REPEAT")==NULL||fixtureActor!=victim)
+                 *(int GAME_PTR)(BtlChar_Get(fixtureActor)+0x1278)=((!getenv("BT4_TEST_CONTACT")||(started&&getenv("BT4_TEST_OUTSIDERS_AI")))&&getenv("BT4_TAG_RUSH_SCENE")&&fixtureActor!=actor&&fixtureActor!=victim)?1:0;
+         }
+-        if (!started && tick >= 150) {
++        /* WiiU-PORT-LAB: BT4_TEST_TECH_REPEAT=N: thrown N times at the CPU, which moves and defends; how many landed */
++        static int repeatAt = 150, repeated, landed, repeatHp, repeatSeen;
++        if (!started && getenv("BT4_TEST_TECH_REPEAT") != NULL && tick >= repeatAt) {
++            int GAME_PTR og = BtlMember_GetActiveGauge(BtlChar_Get(victim));
++            int GAME_PTR mg = BtlMember_GetActiveGauge(chr);
++            int busy = *(int GAME_PTR)(chr+0x948);
++            if (busy != 0xB) return; /* (only from standing free, as a player's button would be taken) */
++            og[0] = og[1]; mg[0] = mg[1];
++            repeatHp = og[0]; repeatSeen = 0;
++        }
++        if (started && getenv("BT4_TEST_TECH_REPEAT") != NULL) {
++            int act = *(int GAME_PTR)(chr+0x948);
++            if (act >= 0x12D && act <= 0x12F) repeatSeen = 1;
++            if (vblanks - began > 60 && !(act >= 0x106 && act <= 0x13B)) {
++                int lost = repeatHp - BtlMember_GetActiveGauge(BtlChar_Get(victim))[0];
++                ++repeated;
++                landed += lost > 1500;
++                fprintf(stderr, "repeat: %d action %x->%x scene %d lost %d (tick %d); landed %d\n", repeated, *(int GAME_PTR)(chr+0x94C), act, repeatSeen, lost, tick, landed);
++                if (repeated >= atoi(getenv("BT4_TEST_TECH_REPEAT"))) exit(0);
++                started = 0; repeatAt = tick + 60 + repeated * 7 % 40;
++            }
++            return;
++        }
++        if (!started && tick >= repeatAt) {
+             int slot = atoi(getenv("BT4_TEST_TECH"));
+             int GAME_PTR gauge = BtlMember_GetActiveGauge(chr);
+             int act = getenv("BT4_RENDER_TEST")&&getenv("BT4_TEST_ACTION")?(int)strtol(getenv("BT4_TEST_ACTION"),NULL,0):BtlAct_GetTechniqueAction(chr, slot);
+--- a/port/src/gs/gs_core.c
++++ b/port/src/gs/gs_core.c
+@@ -4085,6 +4085,9 @@
+ }
+ 
+ #define PH_N 13
++#ifndef __powerpc__ /* (the Wii U's are in wiiu_main.c, for its profiler) */
++volatile uint32_t gPortPhaseNow, gPortPhaseUs;
++#endif
+ void Port_Phase(int k) {
+     extern int gsSkipFrame; /* gs_draw.c */
+     static const char *const name[PH_N - 1] = {"Job_Run", "Gfx_BeginFrame", "pads+script", "sound+AI", "Battle_Update",

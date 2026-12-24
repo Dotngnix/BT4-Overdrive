@@ -1470,7 +1470,12 @@ int __wrap_main(int argc, char **argv)
     /* the pad read does not wait for the render thread's last list (plat_stub.c scePad2Read): 22-33 ms on most ticks that
        were on time. Heavy demo: game frames over 40 ms 240 -> 39. =1: as on a PC */
     env_default("BT4_PAD_LIST_WAIT", "0");
-    env_default("BT3_SCALE", "1");
+    { /* the fights' resolution, chosen in the options (io_rt.c) */
+        extern int iort_scale(void);
+        char scale[16];
+        snprintf(scale, sizeof scale, "%d.%02d", iort_scale() / 100, iort_scale() % 100);
+        env_default("BT3_SCALE", scale);
+    }
     /* The menus as the PC port shows them on a 16:9 screen: its widescreen menu layout (backdrops across the
        width, 2D at its true shape) at twice the console's resolution. Fights are 16:9 too, at BT3_SCALE (measured
        in Cemu: 29.0 / 28.2 fps against 29.5 / 28.5 at 4:3). env.txt BT3_WIDE=0 / BT3_MENU_SCALE=0 turn each part

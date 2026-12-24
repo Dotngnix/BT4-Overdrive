@@ -9,16 +9,23 @@
  * the combo plate with its event messages. Numbers and words are drawn with a small stroke font of its own (below),
  * leaning and outlined; no texture and no allocation per frame.
  *
- * While it is on, the game's own gauges, timer, combo counter and team reserves are hidden (gPortHudHide, patch
- * 0017). Setting "modern_hud" (settings.txt, default 1), env BT4_MODERN_HUD=0/1.
+ * This is one of the HUD's styles (the options' "Fight HUD", options_menu.inc; io_rt.c keeps the choice): the others are
+ * in hud_styles.inc and share its numbers, animation, text and combo counter.
+ *
+ * While one is on, the game's own gauges, timer, combo counter and team reserves are hidden (gPortHudHide, patch
+ * 0017).
  */
 #include "fight_panels.h"
 
 extern int Port_HudSwap(void);
-extern int Port_Setting(const char *name, int def);
+extern int Port_GameProfileEnglish(void);
+extern int iort_hud_style(void); /* io_rt.c: HUD_* below */
 extern int gPortHudHide;
 extern uint64_t SDL_GetTicks(void);
 extern int Battle_GetMode(void); /* src/battle/battle_load.c: BattleRule.mode, 7 = the attract demo */ /* (sdl_headless.c: Uint64) */
+
+/* The styles, by the number kept in the settings ("hud_style"; 0 and 1 are the old "modern_hud"'s values). */
+enum { HUD_ORIGINAL, HUD_MODERN, HUD_LONG, HUD_COMPACT, HUD_ARENA, HUD_SCOUTER, HUD_STYLES };
 
 /* ------------------------------------------------------------------------------------------------ maths (no libc) */
 static float m_sin(float a) /* any angle, about 1e-4 accurate */
@@ -553,6 +560,17 @@ static GsTex m_art(const char *path)
     return m_art_get(path);
 }
 
+/* from here on the draws are of a texture (until hud_flush and the draw kept from before) */
+static void m_tex_begin(GsTex tex)
+{
+    hud_flush();
+    sHudDraw.tex = tex;
+    sHudDraw.sampler = 7; /* linear, clamped */
+    sHudDraw.mode[0] = 1; /* a texture with the GS's alpha (0x80 opaque) */
+    sHudDraw.mode[1] = 0; /* modulated by the vertex colour (0x80 grey = as it is) */
+    sHudDraw.mode[2] = 1; /* its alpha used */
+}
+
 /* mods_ui.cpp portrait_face: the portrait pw units wide (1 x 2), its face point at (x, y), seen through the window
    wx0..wx1, wy0..wy1 (units), faded out from r0 to r1 round (mx, my) and at the window's edges */
 static void m_portrait(GsTex tex, int chara, int flip, float x, float y, float pw, float wx0, float wy0, float wx1, float wy1,
@@ -596,13 +614,8 @@ static void m_portrait(GsTex tex, int chara, int flip, float x, float y, float p
             va[k] = (unsigned char)(255.0f * a * sAlphaAll);
         }
     }
-    hud_flush();
     keep = sHudDraw;
-    sHudDraw.tex = tex;
-    sHudDraw.sampler = 7; /* linear, clamped */
-    sHudDraw.mode[0] = 1; /* a texture with the GS's alpha (0x80 opaque) */
-    sHudDraw.mode[1] = 0; /* modulated by the vertex colour (0x80 grey = as it is) */
-    sHudDraw.mode[2] = 1; /* its alpha used */
+    m_tex_begin(tex);
     for (j = 0; j < G; j++) {
         for (i = 0; i < G; i++) {
             int a = j * (G + 1) + i, b = a + 1, c = a + G + 1, d = c + 1, q, idx[6];
@@ -631,7 +644,8 @@ static const unsigned char kMBar[7][2][3] = {
 static const unsigned char kMMp[2][3] = {{130, 210, 255}, {40, 110, 255}};
 static const unsigned char kMKi[2][3] = {{255, 222, 84}, {240, 168, 10}};
 static const unsigned char kMMsg[5][3] = {{255, 120, 30}, {40, 160, 255}, {255, 170, 30}, {235, 70, 40}, {255, 140, 20}};
-static const char *const kMMsgText[5] = {"CONTRAATAQUE!", "MAX POWER!", "FIJADO", "PRIMER GOLPE!", "BOOST!"};
+static const char *const kMMsgText[2][5] = {{"CONTRAATAQUE!", "MAX POWER!", "FIJADO", "PRIMER GOLPE!", "BOOST!"},
+                                            {"COUNTER!", "MAX POWER!", "LOCKED ON", "FIRST HIT!", "BOOST!"}};
 
 #define M_OUTLINE rgba(0, 0, 0, 0.9f)
 #define M_LOST rgba(228, 28, 28, 0.95f)
@@ -677,11 +691,35 @@ static void m_blade(float t, int lit)
     sStripN = n + 1;
 }
 
-static void m_combo(const FpSide *f, MAnim *an, float now)
+/* where a style has its combo counter: its corner, its size (1: the modern style's) and what is behind it */
+enum { COMBO_PLATE, COMBO_BARE, COMBO_BRACKET };
+typedef struct MComboLook {
+    float x, y, k;
+    int back;
+    unsigned char edge[3];
+} MComboLook;
+
+/* a number with the thousands parted (a dot in Spanish, a comma in English) */
+static void m_thousands(int v, char *out)
+{
+    char b[12];
+    int n = 0;
+    m_itoa(v, b);
+    if (v >= 1000) {
+        m_itoa(v / 1000, out);
+        n = (int)strlen(out);
+        m_itoa(v % 1000 + 1000, b);
+        b[0] = Port_GameProfileEnglish() ? ',' : '.';
+    }
+    strcpy(out + n, b);
+}
+
+static void m_combo(const FpSide *f, MAnim *an, float now, const MComboLook *lk)
 {
     float inK, msgT;
     int msgOn;
-    const float x0 = 214.0f, y0 = 188.0f;
+    const float x0 = lk->x, y0 = lk->y, z = lk->k;
+    const int en = Port_GameProfileEnglish() != 0;
     float keep = sAlphaAll;
     char buf[16];
 
@@ -725,69 +763,77 @@ static void m_combo(const FpSide *f, MAnim *an, float now)
         return;
     }
     if (inK > 0.0f) {
-        float slide = (1.0f - inK) * -40.0f, pop;
-        unsigned d0, d1, cy;
+        float slide = (1.0f - inK) * -40.0f, pop, x = x0 + slide;
+        unsigned d0, d1, edge;
         int dir = sRight ? 2 : 0;
         sAlphaAll = keep * inK;
         d0 = rgba(5, 12, 32, 0.7f);
         d1 = rgba(5, 12, 32, 0.0f);
-        m_plate(VX(x0 + 14 + slide), VY(y0), VX(x0 + 236 + slide), VY(y0), VX(x0 + 222 + slide), VY(y0 + 86), VX(x0 + slide),
-                VY(y0 + 86), d0, d1, d1, d0);
-        cy = rgba(150, 235, 255, 0.95f);
-        m_plate(VX(x0 + 14 + slide), VY(y0), VX(x0 + 20 + slide), VY(y0), VX(x0 + 6 + slide), VY(y0 + 86), VX(x0 + slide), VY(y0 + 86),
-                cy, cy, cy, cy);
+        edge = rgba(lk->edge[0], lk->edge[1], lk->edge[2], 0.95f);
+        if (lk->back != COMBO_BARE) {
+            m_plate(VX(x + 14 * z), VY(y0), VX(x + 236 * z), VY(y0), VX(x + 222 * z), VY(y0 + 86 * z), VX(x), VY(y0 + 86 * z), d0, d1,
+                    d1, d0);
+        }
+        if (lk->back == COMBO_PLATE) {
+            m_plate(VX(x + 14 * z), VY(y0), VX(x + 20 * z), VY(y0), VX(x + 6 * z), VY(y0 + 86 * z), VX(x), VY(y0 + 86 * z), edge,
+                    edge, edge, edge);
+        } else if (lk->back == COMBO_BRACKET) {
+            hud_line(VX(x + 14 * z), VY(y0), VX(x), VY(y0), 2.0f * sMy, edge);
+            hud_line(VX(x), VY(y0), VX(x), VY(y0 + 86 * z), 2.0f * sMy, edge);
+            hud_line(VX(x), VY(y0 + 86 * z), VX(x + 14 * z), VY(y0 + 86 * z), 2.0f * sMy, edge);
+        }
         pop = 1.0f + 0.22f * (1.0f - m_clamp01((now - an->popAt) / 0.18f));
         m_itoa(an->hits > 999 ? 999 : an->hits, buf);
         {
-            float size = 46.0f * pop, tx = (sRight ? sMW - (x0 + 26 + slide) : x0 + 26 + slide);
+            float size = 46.0f * z * pop, tx = sRight ? sMW - (x + 26 * z) : x + 26 * z;
             float wnum = m_text_w(buf) * size / 6.0f;
-            m_text(buf, tx, y0 + 54, size, dir, rgba(255, 246, 200, 1), rgba(255, 178, 30, 1), rgba(40, 14, 4, 0.95f));
-            m_text("GOLPES", sRight ? tx - wnum - 10.0f : tx + wnum + 10.0f, y0 + 52, 20.0f, dir, rgba(255, 255, 255, 1),
-                   rgba(255, 210, 122, 1), rgba(40, 14, 4, 0.95f));
+            m_text(buf, tx, y0 + 54 * z, size, dir, rgba(255, 246, 200, 1), rgba(255, 178, 30, 1), rgba(40, 14, 4, 0.95f));
+            m_text(en ? "HITS" : "GOLPES", sRight ? tx - wnum - 10.0f * z : tx + wnum + 10.0f * z, y0 + 52 * z, 20.0f * z, dir,
+                   rgba(255, 255, 255, 1), rgba(255, 210, 122, 1), rgba(40, 14, 4, 0.95f));
         }
         if (an->dmgTo > 0.0f) {
             float tt = an->dmgFor > 0.0f ? m_clamp01((now - an->dmgAt) / an->dmgFor) : 1.0f;
             int dmg = (int)(an->dmgFrom + (an->dmgTo - an->dmgFrom) * tt + 0.5f);
-            float tx = sRight ? sMW - (x0 + 30 + slide) : x0 + 30 + slide, wnum;
-            dmg = dmg > 99999 ? 99999 : dmg;
-            if (dmg >= 1000) { /* (es: a dot between the thousands) */
-                char b2[8];
-                m_itoa(dmg / 1000, buf);
-                m_itoa(dmg % 1000 + 1000, b2);
-                b2[0] = '.';
-                strcat(buf, b2);
-            } else {
-                m_itoa(dmg, buf);
-            }
-            wnum = m_text_w(buf) * 18.0f / 6.0f;
-            m_text(buf, tx, y0 + 80, 18.0f, dir, rgba(255, 255, 255, 1), rgba(169, 226, 255, 1), rgba(4, 10, 28, 0.95f));
-            m_text("DAN~O", sRight ? tx - wnum - 8.0f : tx + wnum + 8.0f, y0 + 79, 16.0f, dir, rgba(207, 232, 255, 1),
-                   rgba(143, 184, 232, 1), rgba(4, 10, 28, 0.95f));
+            float tx = sRight ? sMW - (x + 30 * z) : x + 30 * z, wnum;
+            m_thousands(dmg > 99999 ? 99999 : dmg, buf);
+            wnum = m_text_w(buf) * 18.0f * z / 6.0f;
+            m_text(buf, tx, y0 + 80 * z, 18.0f * z, dir, rgba(255, 255, 255, 1), rgba(169, 226, 255, 1), rgba(4, 10, 28, 0.95f));
+            m_text(en ? "DAMAGE" : "DAN~O", sRight ? tx - wnum - 8.0f * z : tx + wnum + 8.0f * z, y0 + 79 * z, 16.0f * z, dir,
+                   rgba(207, 232, 255, 1), rgba(143, 184, 232, 1), rgba(4, 10, 28, 0.95f));
         }
     }
     if (msgOn) { /* the event banner: in 0.1 s, held 1.2 s, out 0.1 s */
         float a = msgT < 0.1f ? msgT / 0.1f : msgT > 1.3f ? (1.4f - msgT) / 0.1f : 1.0f;
-        float slide = (1.0f - m_clamp01(msgT / 0.1f)) * -30.0f, by = y0 + 98, bw = 250;
+        float x = x0 + (1.0f - m_clamp01(msgT / 0.1f)) * -30.0f, by = y0 + 98 * z, bw = 250 * z;
         const unsigned char *c = kMMsg[an->msg];
         sAlphaAll = keep * m_clamp01(a);
-        m_plate(VX(x0 + 10 + slide), VY(by), VX(x0 + bw + slide), VY(by), VX(x0 + bw - 10 + slide), VY(by + 34), VX(x0 + slide),
-                VY(by + 34), colk(c, 1, 0.95f), colk(c, 1, 0), colk(c, 1, 0), colk(c, 1, 0.95f));
-        m_text(kMMsgText[an->msg], sRight ? sMW - (x0 + 18 + slide) : x0 + 18 + slide, by + 26, 19.0f, sRight ? 2 : 0,
+        m_plate(VX(x + 10 * z), VY(by), VX(x + bw), VY(by), VX(x + bw - 10 * z), VY(by + 34 * z), VX(x), VY(by + 34 * z),
+                colk(c, 1, 0.95f), colk(c, 1, 0), colk(c, 1, 0), colk(c, 1, 0.95f));
+        m_text(kMMsgText[en][an->msg], sRight ? sMW - (x + 18 * z) : x + 18 * z, by + 26 * z, 19.0f * z, sRight ? 2 : 0,
                rgba(255, 255, 255, 1), rgba(255, 241, 200, 1), rgba(30, 8, 4, 0.9f));
     }
     sAlphaAll = keep;
 }
 
-static void m_side(const FpSide *f, MAnim *an, float now, float dt)
+/* What a side's gauges show now, worked out once for whichever style draws them. */
+typedef struct MView {
+    const FpSide *f;
+    const FpMember *m;       /* the member fighting */
+    float now, hitAt;        /* hitAt: the last loss of health */
+    int hp, bars, left;      /* its health; its bars; those not empty (the one being spent included) */
+    float barPart, trailPart; /* of the bar being spent: what is left, and with the damage just taken */
+    int kiBars, mpOn;        /* ki cells; powered up (the cells show the time left of it) */
+    float ki, kiTrail, mp;   /* in cells */
+    float pulse, charge;     /* brightness: powered up; the max power filling */
+    int stocks, stockMost;   /* blast stocks, and the most it can hold */
+    float stockPart;         /* of the next one */
+} MView;
+
+static void m_view(const FpSide *f, MAnim *an, float now, float dt, MView *v)
 {
     const FpMember *m = &f->m[f->active >= 0 && f->active < FP_MEMBERS ? f->active : 0];
-    const float kBarX0 = 206, kBarX1 = 606, kPipX = 214, kPipStep = 22, kPipW = 17, kKiX = 196, kKiStep = 70, kKiW = 67;
-    float hpMax = m->hpMax > 0 ? (float)m->hpMax : 10000.0f, hp = m_min(m_max((float)m->hp, 0.0f), hpMax);
-    int bars = ((int)hpMax + 9999) / 10000, left = hp > 0 ? ((int)hp + 9999) / 10000 : 0, i, key;
-    float len = kBarX1 - kBarX0, barPart, trailPart, shake;
-    int kiBars, mp, count, most;
-    float ki, mpCells, pulse, charge, stock, part;
-    char buf[12];
+    float hpMax = m->hpMax > 0 ? (float)m->hpMax : 10000.0f, hp = m_min(m_max((float)m->hp, 0.0f), hpMax), stock;
+    int bars = ((int)hpMax + 9999) / 10000, left = hp > 0 ? ((int)hp + 9999) / 10000 : 0, key;
 
     bars = bars < 1 ? 1 : bars > 7 ? 7 : bars;
     key = f->active << 16 | (m->chara + 1);
@@ -824,6 +870,49 @@ static void m_side(const FpSide *f, MAnim *an, float now, float dt)
     an->blast += ((float)f->blast - an->blast) * m_clamp01(dt * 10.0f);
     an->mp += (m_clamp01((float)f->maxPower / 30000.0f) - an->mp) * m_clamp01(dt * 14.0f);
 
+    v->f = f;
+    v->m = m;
+    v->now = now;
+    v->hitAt = an->hitAt;
+    v->hp = (int)hp;
+    v->bars = bars;
+    v->left = left;
+    v->barPart = left > 0 ? m_clamp01((hp - (float)(left - 1) * 10000.0f) / 10000.0f) : 0.0f;
+    v->trailPart = left > 0 ? m_clamp01((an->trail - (float)(left - 1) * 10000.0f) / 10000.0f) : 0.0f;
+    v->kiBars = f->kiMax > 0 ? (f->kiMax + 19999) / 20000 : 5;
+    v->kiBars = v->kiBars < 1 ? 1 : v->kiBars > 8 ? 8 : v->kiBars;
+    v->ki = an->ki / 20000.0f;
+    v->kiTrail = an->kiTrail / 20000.0f;
+    v->mp = an->mp * (float)v->kiBars;
+    v->mpOn = f->poweredUp != 0;
+    v->pulse = v->mpOn ? 0.85f + 0.15f * m_sin(now * 8.0f) : 1.0f;
+    v->charge = (!v->mpOn && an->mp > 0.004f) ? 0.8f + 0.2f * m_sin(now * 14.0f) : 1.0f;
+    stock = an->blast / 100000.0f;
+    v->stocks = (int)(stock + 0.001f);
+    v->stockMost = f->blastMax / 100000;
+    v->stockPart = (v->stocks >= v->stockMost && v->stockMost > 0) ? 1.0f : m_clamp01(stock - (float)v->stocks);
+    v->stocks = v->stocks < 0 ? 0 : v->stocks > 99 ? 99 : v->stocks;
+}
+
+/* the shake of the health for a moment after a hit (until sDx = sDy = 0) */
+static void m_shake(const MView *v)
+{
+    float shake = v->now - v->hitAt < 0.25f ? (1.0f - (v->now - v->hitAt) / 0.25f) * 3.0f : 0.0f;
+    if (shake > 0.0f) {
+        sDx = m_cos(v->now * 70.0f) * shake * 0.4f * (sRight ? -1.0f : 1.0f);
+        sDy = m_sin(v->now * 90.0f) * shake * 0.6f;
+    }
+}
+
+static void m_side(const MView *v)
+{
+    const FpMember *m = v->m;
+    const float kBarX0 = 206, kBarX1 = 606, kPipX = 214, kPipStep = 22, kPipW = 17, kKiX = 196, kKiStep = 70, kKiW = 67;
+    const float len = kBarX1 - kBarX0, barPart = v->barPart, trailPart = v->trailPart;
+    const int bars = v->bars, left = v->left;
+    int i;
+    char buf[12];
+
     /* the corner's shade, so the parts read over a bright sky */
     hud_glow(VX(80), VY(40), 620.0f * sMy, rgba(5, 12, 32, 0.55f), rgba(5, 12, 32, 0.22f));
 
@@ -838,24 +927,15 @@ static void m_side(const FpSide *f, MAnim *an, float now, float dt)
     }
 
     /* blast stock: the count under the fighter, the blade round it lit as the next stock fills */
-    stock = an->blast / 100000.0f;
-    count = (int)(stock + 0.001f);
-    most = f->blastMax / 100000;
-    part = (count >= most && most > 0) ? 1.0f : stock - (float)count;
     m_blade(1.0f, 0);
     m_outline(M_OUTLINE, 1.0f);
-    if (part > 0.01f) {
-        m_blade(part, 1);
+    if (v->stockPart > 0.01f) {
+        m_blade(v->stockPart, 1);
     }
-    m_itoa(count < 0 ? 0 : count > 99 ? 99 : count, buf);
+    m_itoa(v->stocks, buf);
     m_text(buf, sRight ? sMW - 58 : 58, 258, 48.0f, 1, rgba(255, 255, 255, 1), rgba(169, 226, 255, 1), rgba(4, 10, 28, 0.95f));
 
-    /* the health shakes for a moment after a hit */
-    shake = now - an->hitAt < 0.25f ? (1.0f - (now - an->hitAt) / 0.25f) * 3.0f : 0.0f;
-    if (shake > 0.0f) {
-        sDx = m_cos(now * 70.0f) * shake * 0.4f * (sRight ? -1.0f : 1.0f);
-        sDy = m_sin(now * 90.0f) * shake * 0.6f;
-    }
+    m_shake(v);
     /* the reserve bars: one pip per bar after the one being spent, each in its bar's colour */
     for (i = 0; i <= bars - 2; i++) {
         float x = kPipX + i * kPipStep;
@@ -871,12 +951,10 @@ static void m_side(const FpSide *f, MAnim *an, float now, float dt)
 #define THICK(x) (16.0f - 6.0f * ((x) - kBarX0) / len)
     m_strip(kBarX0 - 3, kBarX1 + 3, 15, 22, 16, 10, 14, rgba(4, 10, 26, 0.9f), rgba(4, 10, 26, 0.9f), 0, 0, 0);
     m_outline(M_OUTLINE, 1.2f);
-    barPart = left > 0 ? m_clamp01((hp - (float)(left - 1) * 10000.0f) / 10000.0f) : 0.0f;
     if (left > 1) {
         m_strip(kBarX0, kBarX1, 18, THICK(kBarX0), THICK(kBarX1), 8, 12, colk(m_barcol(left - 1, 0), 0.72f, 1),
                 colk(m_barcol(left - 1, 1), 0.8f, 1), 1, kBarX0, kBarX1);
     }
-    trailPart = left > 0 ? m_clamp01((an->trail - (float)(left - 1) * 10000.0f) / 10000.0f) : 0.0f;
     if (trailPart > barPart + 0.002f) {
         float xe = kBarX0 + len * trailPart;
         m_strip(kBarX0, xe, 18, THICK(kBarX0), THICK(xe), 8, 8, M_LOST, M_LOST, 0, 0, 0);
@@ -889,33 +967,39 @@ static void m_side(const FpSide *f, MAnim *an, float now, float dt)
     }
 #undef THICK
     /* ki: one cell per bar, then the max power gauge over the full cells (its time when powered up) */
-    kiBars = f->kiMax > 0 ? (f->kiMax + 19999) / 20000 : 5;
-    kiBars = kiBars < 1 ? 1 : kiBars > 8 ? 8 : kiBars;
-    ki = an->ki / 20000.0f;
-    mpCells = an->mp * (float)kiBars;
-    mp = f->poweredUp != 0;
-    pulse = mp ? 0.85f + 0.15f * m_sin(now * 8.0f) : 1.0f;
-    charge = (!mp && an->mp > 0.004f) ? 0.8f + 0.2f * m_sin(now * 14.0f) : 1.0f;
-    for (i = 0; i < kiBars; i++) {
+    for (i = 0; i < v->kiBars; i++) {
         float x = kKiX + i * kKiStep;
-        float fill = mp ? m_clamp01(mpCells - i) : m_clamp01(ki - i);
-        float g = mp ? 0.0f : m_clamp01(mpCells - i), lost;
-        const unsigned char *k0 = mp ? kMMp[0] : kMKi[0], *k1 = mp ? kMMp[1] : kMKi[1];
+        float fill = v->mpOn ? m_clamp01(v->mp - i) : m_clamp01(v->ki - i);
+        float g = v->mpOn ? 0.0f : m_clamp01(v->mp - i), lost;
+        const unsigned char *k0 = v->mpOn ? kMMp[0] : kMKi[0], *k1 = v->mpOn ? kMMp[1] : kMKi[1];
         m_strip(x, x + kKiW, 44, 12, 12, 6, 6, rgba(6, 14, 34, 0.85f), rgba(6, 14, 34, 0.85f), 0, 0, 0);
         m_outline(M_OUTLINE, (fill >= 0.999f || g > 0.0f) ? 2.0f : 1.2f);
-        lost = mp ? 0.0f : m_clamp01(an->kiTrail / 20000.0f - i);
+        lost = v->mpOn ? 0.0f : m_clamp01(v->kiTrail - i);
         if (lost > fill + 0.01f) {
             m_strip(x + 2.5f, x + 2.5f + (kKiW - 5) * lost, 46.5f, 7, 7, 5, 5, M_LOST, M_LOST, 0, 0, 0);
         }
         if (fill > 0.01f) {
-            m_strip(x + 2.5f, x + 2.5f + (kKiW - 5) * fill, 46.5f, 7, 7, 5, 5, colk(k0, pulse, 1), colk(k1, pulse, 1), 0, 0, 0);
+            m_strip(x + 2.5f, x + 2.5f + (kKiW - 5) * fill, 46.5f, 7, 7, 5, 5, colk(k0, v->pulse, 1), colk(k1, v->pulse, 1), 0, 0, 0);
         }
         if (g > 0.01f) {
-            m_strip(x + 2.5f, x + 2.5f + (kKiW - 5) * g, 46.5f, 7, 7, 5, 5, colk(kMMp[0], charge, 1), colk(kMMp[1], charge, 1), 0, 0, 0);
+            m_strip(x + 2.5f, x + 2.5f + (kKiW - 5) * g, 46.5f, 7, 7, 5, 5, colk(kMMp[0], v->charge, 1), colk(kMMp[1], v->charge, 1), 0, 0, 0);
         }
     }
     sDx = sDy = 0.0f;
-    m_combo(f, an, now);
+}
+
+/* the timer's number, centred at cx, its baseline at y; red and beating in the last ten seconds */
+static void m_timer_text(const FpState *st, float cx, float y, float size, float now)
+{
+    char buf[8];
+    int t = st->timer > 999 ? 999 : st->timer < 0 ? 0 : st->timer;
+    m_itoa(t, buf);
+    if (st->timerClock && t < 10) {
+        float p = 0.75f + 0.25f * m_sin(now * 9.0f);
+        m_text(buf, cx, y, size, 1, rgba(255, 210, 200, p), rgba(255, 90, 60, p), rgba(4, 10, 28, 0.95f));
+    } else {
+        m_text(buf, cx, y, size, 1, rgba(255, 255, 255, 1), rgba(169, 226, 255, 1), rgba(4, 10, 28, 0.95f));
+    }
 }
 
 static void m_timer(const FpState *st, float now)
@@ -924,8 +1008,6 @@ static void m_timer(const FpState *st, float now)
     unsigned sh = rgba(0, 0, 0, 0.35f), lc = rgba(140, 190, 255, 0.7f);
     float ax = (cx - w / 2) * sMx, bx = (cx + w / 2) * sMx, cxp = (cx + w / 2 - sl) * sMx, dxp = (cx - w / 2 + sl) * sMx;
     float t0 = top * sMy, t1 = (top + h) * sMy, d4 = 4 * sMy;
-    char buf[8];
-    int t;
     m_plate(ax, t0 + d4, bx, t0 + d4, cxp, t1 + d4, dxp, t1 + d4, sh, sh, sh, sh);
     m_plate(ax, t0, bx, t0, cxp, t1, dxp, t1, rgba(30, 60, 118, 0.95f), rgba(30, 60, 118, 0.95f), rgba(7, 16, 38, 0.95f),
             rgba(7, 16, 38, 0.95f));
@@ -935,26 +1017,12 @@ static void m_timer(const FpState *st, float now)
     hud_line(dxp, t1, ax, t0, 1.4f * sMy, lc);
     hud_line((cx - w / 2 + sl + 6) * sMx, (top + h + 5) * sMy, (cx + w / 2 - sl - 6) * sMx, (top + h + 5) * sMy, 2.5f * sMy,
              rgba(150, 235, 255, 0.9f));
-    t = st->timer > 999 ? 999 : st->timer < 0 ? 0 : st->timer;
-    m_itoa(t, buf);
-    if (st->timerClock && t < 10) {
-        float p = 0.75f + 0.25f * m_sin(now * 9.0f);
-        m_text(buf, cx, 56, 40.0f, 1, rgba(255, 210, 200, p), rgba(255, 90, 60, p), rgba(4, 10, 28, 0.95f));
-    } else {
-        m_text(buf, cx, 56, 40.0f, 1, rgba(255, 255, 255, 1), rgba(169, 226, 255, 1), rgba(4, 10, 28, 0.95f));
-    }
+    m_timer_text(st, cx, 56, 40.0f, now);
 }
 
-static int modern_on(void)
-{
-    static int on = -1;
-    if (on < 0) {
-        on = getenv("BT4_MODERN_HUD") != NULL ? atoi(getenv("BT4_MODERN_HUD")) != 0 : Port_Setting("modern_hud", 1) != 0;
-    }
-    return on;
-}
+#include "hud_styles.inc"
 
-/* The Modern HUD of the last blank into target `target` (the picture shown); sets which of the game's HUD pieces
+/* The HUD of the chosen style, of the last blank, into target `target` (the picture shown); sets which of the game's HUD pieces
    are hidden for the next frame. */
 static void modern_append(int target)
 {
@@ -962,7 +1030,7 @@ static void modern_append(int target)
     static float enterAt, leaveAt = -10.0f, lastNow;
     static int wasOn;
     float now = (float)SDL_GetTicks() / 1000.0f, dt = lastNow > 0.0f ? now - lastNow : 0.0f, fade;
-    int on, place, swap;
+    int on, place, swap, style;
 
     lastNow = now;
     if (target < 0 || !PortPanels_Read(&st)) {
@@ -976,8 +1044,10 @@ static void modern_append(int target)
         wasOn = 0;
         return;
     }
-    if (!modern_on()) {
+    style = iort_hud_style();
+    if (style == HUD_ORIGINAL) {
         gPortHudHide = 0;
+        wasOn = 0; /* (another one chosen in this fight starts afresh) */
         return;
     }
     on = st.battle && st.gauges;
@@ -1025,12 +1095,12 @@ static void modern_append(int target)
         int side = place ^ swap;
         if (st.side[side].found) {
             sRight = place == 1;
-            m_side(&st.side[side], &sMAnim[side], now, dt > 0.1f ? 0.1f : dt);
+            m_style_side(style, &st.side[side], &sMAnim[side], now, dt > 0.1f ? 0.1f : dt);
         }
     }
     sRight = 0;
     if (st.timerSet && !(st.timerClock && st.timer < 0)) { /* (a fight without a time limit shows no clock) */
-        m_timer(&st, now);
+        m_style_timer(style, &st, now);
     }
     sAlphaAll = 1.0f;
     hud_flush();

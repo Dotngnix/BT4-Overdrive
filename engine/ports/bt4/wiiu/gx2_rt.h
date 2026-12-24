@@ -75,6 +75,7 @@ void gx2rt_copy_aux(int target, int toDate, int x, int y, int w, int h);
 int gx2rt_fb_upload(int k, const void *rgba);     /* a 1024 x 1024 RGBA8 picture of GS memory (frame buffer k) */
 void gx2rt_fb_blit(int k, int target);
 void gx2rt_present(int target, int pageAspectMilli); /* the target's 512 x 448 picture to the TV and the GamePad */
+void gx2rt_mark_note(const char *what); /* BT4_GPU_MARKS=2: a word on the run the next mark ends */
 int gx2rt_marks_on(void); /* BT4_GPU_MARKS: the GPU's own time by kind of draw */
 void gx2rt_mark(int kind);
 void gx2rt_flush_slots(const void *p, uint32_t count, uint32_t stride, uint32_t used); /* (any core) */

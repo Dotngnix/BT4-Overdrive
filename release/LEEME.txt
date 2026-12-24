@@ -59,7 +59,12 @@ CONTROLES
 ---------
 - Se juega con el GamePad de Wii U. Los avisos del juego muestran
   sus botones. En los menus: B acepta y X vuelve.
-- + y - a la vez muestran u ocultan el contador de FPS.
+- + y - a la vez abren las OPCIONES: contador de FPS, interfaz
+  nueva o clasica, barras de pelea, resolucion, mods y camara,
+  y desbloquear todo. Lo que elijas se guarda solo.
+- "Desbloquear todo" cambia tu partida y no se puede deshacer.
+- Mods: con izquierda/derecha se activan y con B se ajustan.
+  Los tuyos van en SD:/bt4/mods (una carpeta con mod.lua).
 - Boton HOME: abre el menu HOME de la consola; desde ahi vuelves
   al juego o lo cierras.
 
@@ -81,8 +86,9 @@ SI ALGO NO FUNCIONA
 
 A TENER EN CUENTA
 -----------------
-- Las peleas del modo historia van a unas 29 imagenes por
-  segundo de media; Tag Team (2 contra 2) y algunos escenarios
+- Las peleas del modo historia van a unas 30 imagenes por
+  segundo con la resolucion al 100 %; subirla o activar
+  "Aspecto anime" baja los FPS. Tag Team (2 contra 2) y algunos escenarios
   grandes van mas lentos. Se sigue mejorando.
 - Los archivos que genera el instalador salen de TU disco: son
   solo para tu uso personal. No los compartas.

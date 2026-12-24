@@ -1,0 +1,202 @@
+WiiU-PORT-LAB: the port's options change the interface while the game runs (menus and HUD), pause a fight, set its resolution, and unlock everything from the main menu
+
+--- a/port/src/gs/menu_modern.c
++++ b/port/src/gs/menu_modern.c
+@@ -8,17 +8,29 @@
+ #include "menu_modern.h"
+ 
+ extern int Port_Setting(const char *name, int def); /* plat_settings.c */
++extern void Port_SettingSave(const char *name, int value);
+ 
+ static PortMenuState sState;
+ static volatile unsigned sSeq; /* odd while it is written */
+ 
++static int sOn = -1, sPicked = -1;
++
+ int PortMenuModern_On(void) {
+-    static int on = -1;
+-    if (on < 0) {
++    if (sOn < 0) {
+         const char *e = getenv("BT4_MODERN_MENU");
+-        on = e != NULL ? atoi(e) != 0 : Port_Setting("modern_menu", 1) != 0;
++        sOn = e != NULL ? atoi(e) != 0 : Port_Setting("modern_menu", 1) != 0;
+     }
+-    return on;
++    return sOn;
++}
++
++/* "Unlock everything" of the port's options: 0 not asked, 1 to be confirmed, 2 asked (the main menu does it, menu_a.c: the
++   save is loaded there and can be written), 3 done. */
++static int sUnlock;
++int PortUnlock_Get(void) { return sUnlock; }
++void PortUnlock_Set(int v) { sUnlock = v; }
++
++int PortMenuModern_Picked(void) {
++    return sPicked;
+ }
+ 
+ extern int Port_GameProfileEnglish(void); /* game_profile.c */
+@@ -85,6 +97,18 @@
+     put(&s);
+ }
+ 
++/* The interface chosen while the game runs (the game's thread, between two of its frames): the menus from their next
++   frame, the fight's HUD with them (hud_modern.inc). Kept in the settings; the caller writes the file. */
++void PortMenuModern_Set(int on) {
++    sOn = sPicked = on != 0;
++    Port_SettingSave("modern_menu", sOn);
++    Port_SettingSave("modern_hud", sOn);
++    if (!sOn) {
++        sHold = 0;
++        PortMenuModern_Leave();
++    }
++}
++
+ int PortMenuModern_Read(PortMenuState *out) {
+     int tries;
+     for (tries = 0; tries < 64; tries++) {
+--- a/port/src/gs/menu_modern.h
++++ b/port/src/gs/menu_modern.h
+@@ -32,6 +32,10 @@
+ } PortMenuState;
+ 
+ int PortMenuModern_On(void);                          /* setting "modern_menu" (default 1), env BT4_MODERN_MENU */
++void PortMenuModern_Set(int on);                      /* chosen while running: the menus and the HUD; saved */
++int PortUnlock_Get(void);                             /* the options' "unlock everything" (menu_modern.c) */
++void PortUnlock_Set(int v);
++int PortMenuModern_Picked(void);                      /* what was chosen in this run, or -1 */
+ void PortMenuModern_Publish(const PortMenuState *s);  /* the game, each frame it draws the screen */
+ void PortMenuModern_Leave(void);                      /* the game, when the screen is gone */
+ int PortMenuModern_Read(PortMenuState *out);          /* the renderer: 1 if a screen is up */
+--- a/port/src/gs/gs_draw.c
++++ b/port/src/gs/gs_draw.c
+@@ -4354,6 +4354,12 @@
+     draw_push(&d);
+ }
+ 
++/* The Wii U's options (io_rt.c): the fights' resolution, in hundredths of the game's own; applied between two frames.
++   In the menus, that have their own (BT3_MENU_SCALE), it waits for the next fight. */
++void Port_FightScale(int percent) {
++    gsPendingScale = (float)percent / 100.0f;
++}
++
+ /* A new resolution multiplier: every render target is dropped and made again at the new size when the game next
+    draws to it. Buffers that carry something over from the previous frame start empty for one frame. */
+ static void interp_scale_changed(void);
+@@ -4657,7 +4663,7 @@
+     GsBackend *sb;
+ 
+     gsScale = getenv("BT3_SCALE") != NULL ? (float)atof(getenv("BT3_SCALE")) : Port_Setting("scale_percent", Port_Setting("scale", 2) * 100) / 100.0f;
+-    gsScale = !isfinite(gsScale) || gsScale <= 0 ? 2.0f : gsScale <= .5f ? .5f : gsScale < 1.0f ? .75f : gsScale > 8 ? 8 : (float)(int)gsScale;
++    gsScale = !isfinite(gsScale) || gsScale <= 0 ? 2.0f : gsScale <= .5f ? .5f : gsScale < 1.0f ? .75f : gsScale > 8 ? 8 : (float)(int)(gsScale * 4.0f) / 4.0f;
+     sPerformanceMode = Port_Setting("performance_mode", 0) != 0;
+     gsPendingScale = 0;
+     gsVerts = malloc(MAX_VERTS * sizeof(Vtx));
+--- a/src/menu/menu_a.c
++++ b/src/menu/menu_a.c
+@@ -17,11 +17,30 @@
+ void MainMenu_StartBallLoops(void);
+ static s32 sUnlockStep, sUnlockSaving;
+ 
++static void MainMenu_UnlockNow(void) {
++    const s32 haveBalls=(gSaveData->unlockFlags&0x7f)==0x7f;
++    Save_UnlockFromMenu(gSaveData);
++    if (getenv("BT4_RENDER_TEST")) fprintf(stderr,"bt4: main menu unlock code accepted\n");
++    if (!haveBalls) MainMenu_StartBallLoops();
++    Snd_PlaySe(1,1);
++    McFlow_Init(1);
++    McFlow_StartAutoSave();
++    sUnlockSaving=1;
++}
++
+ static s32 MainMenu_UnlockInput(void) {
++    extern int PortUnlock_Get(void);
++    extern void PortUnlock_Set(int v);
+     static const u32 sequence[]={PAD_DOWN|PAD_RIGHT,PAD_TRIANGLE,PAD_DOWN|PAD_LEFT,PAD_TRIANGLE,PAD_UP};
+     const s32 count=sizeof(sequence)/sizeof(sequence[0]);
+     const u32 shoulders=PAD_L1|PAD_R1;
+     const u32 buttons=0xffffu&~shoulders;
++    if (PortUnlock_Get()==2) { /* the port's options (ports/bt4/wiiu/options_menu.inc) */
++        PortUnlock_Set(3);
++        printf("bt4: everything unlocked (options)\n");
++        MainMenu_UnlockNow();
++        return 1;
++    }
+     if ((gPad[0].held&shoulders)!=shoulders) {
+         sUnlockStep=0;
+         return 0;
+@@ -31,14 +50,7 @@
+     if (!pressed || sUnlockStep>=count) return 1;
+     if (down==sequence[sUnlockStep]) {
+         if (++sUnlockStep==count) {
+-            const s32 haveBalls=(gSaveData->unlockFlags&0x7f)==0x7f;
+-            Save_UnlockFromMenu(gSaveData);
+-            if (getenv("BT4_RENDER_TEST")) fprintf(stderr,"bt4: main menu unlock code accepted\n");
+-            if (!haveBalls) MainMenu_StartBallLoops();
+-            Snd_PlaySe(1,1);
+-            McFlow_Init(1);
+-            McFlow_StartAutoSave();
+-            sUnlockSaving=1;
++            MainMenu_UnlockNow();
+         }
+     } else if (down&~sequence[sUnlockStep]) {
+         sUnlockStep=down==sequence[0]?1:0;
+@@ -81,6 +93,13 @@
+ #include "sys/color_fade.h"
+ extern s32 Dialog_PortShown(void); /* src/sys/dialog.c */
+ 
++/* The main menu's option plates, arrows and dragon-ball row, hidden under the modern menu or shown again. */
++static void MainMenu_PortHide(MFlash *flash, s32 on) {
++    Flash_PortHidePrefix(flash, "mc_menu_plate_", on);
++    Flash_PortHidePrefix(flash, "mc_menu_yajirusi", on);
++    Flash_PortHidePrefix(flash, "mc_ch_a_db_", on);
++}
++
+ /* A mode's modern menu (port/src/gs/menu_modern.c, drawn by the renderer over the picture) over a movie whose rows
+    are the plates "mc_menu_plate_N": the plates, their arrows and (rootShapes) the bodies of the movie's windows, the
+    shapes of its own timeline, are hidden, and the rows in `st` are published with the cursor. While a dialog is up
+@@ -647,16 +666,9 @@
+         /* The modern main menu (port/src/gs/menu_modern.c; drawn by the renderer over the picture): the movie's
+            backdrop, clouds, road and guides stay; its option plates, arrows and dragon-ball row are hidden, and the
+            message window is not drawn. What the menu does is unchanged: only what is drawn. */
+-        static char *const kHide[] = {"mc_menu_plate_1", "mc_menu_plate_2", "mc_menu_plate_3", "mc_menu_plate_4",
+-                                      "mc_menu_plate_5", "mc_menu_plate_6", "mc_menu_plate_7", "mc_menu_yajirusi",
+-                                      "mc_menu_yajirusi_up", "mc_menu_yajirusi_down", "mc_ch_a_db_1", "mc_ch_a_db_2",
+-                                      "mc_ch_a_db_3", "mc_ch_a_db_4", "mc_ch_a_db_5", "mc_ch_a_db_6", "mc_ch_a_db_7"};
+         PortMenuState st;
+         s32 k;
+-        for (k = 0; k < (s32)(sizeof(kHide) / sizeof(kHide[0])); k++) {
+-            Flash_FindLabel(flash, NULL, kHide[k], &ref);
+-            Flash_ClipSetFlags(flash, &ref, 2, 0);
+-        }
++        MainMenu_PortHide(flash, 1);
+         memset(&st, 0, sizeof(st));
+         st.screen = 1;
+         st.count = gMainMenu->itemCount < PORT_MENU_ITEMS ? gMainMenu->itemCount : PORT_MENU_ITEMS;
+@@ -684,6 +696,7 @@
+         Port_MenuPage(0);
+         return;
+     }
++    MainMenu_PortHide(flash, 0); /* (the interface may have been changed while it was up) */
+ #endif
+     for (i = 0; i < MAINMENU_FLASH_NUM; i++) {
+         Flash_Draw(&gMainMenu->flash[i]);
+--- a/src/battle/hud_e_d.c
++++ b/src/battle/hud_e_d.c
+@@ -75,6 +75,16 @@
+     return 0;
+ }
+ 
++#ifdef PORT
++/* WiiU-PORT-LAB: 1 while a fight that START would pause is running (the port's options pause it: io_rt.c). */
++s32 Port_FightRunning(void) {
++    extern int Port_BattleSeqState(void); /* port/src/headless.c: 3 while they fight, -1 outside a battle */
++    extern int Port_NetActive(void);
++    return Port_BattleSeqState() == 3 && Battle_GetMode() != 7 && !Port_NetActive() &&
++           !(Battle_GetWork()->flags & (BATTLE_FLAG_PAUSE | BATTLE_FLAG_PAUSE_MENU));
++}
++#endif
++
+ /* Sequence condition "START pressed": while a loaded replay plays only pad 0 counts, else any pad of the list. */
+ s32 BtlPause_CheckStart(void) {
+ #ifdef PORT

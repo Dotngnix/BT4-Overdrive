@@ -473,10 +473,48 @@ typedef struct Target {
     GX2Texture colTex, auxTex, depTex;
     int mem1;            /* BT4_MAIN_MEM1: col and aux are in MEM1 now, their own images kept at m2col, m2aux */
     void *m2col, *m2aux;
+    void *m2dep;         /* BT4_DEPTH_MEM1: the depth is in MEM1 too, its own image kept here (NULL: it is not) */
 } Target;
 static void mem1_drop(Target *t);
 static Target sTgt[GX2RT_MAX_TARGETS];
 static int sTgW = 1024, sTgH = 1024;
+/* The rows of a target that have memory. The game draws in the top 448 of the 1024 rows of GS memory a target stands
+   for (the console, story fights and the title: no scissor went lower), so a surface is made 512 rows tall (times the
+   scale; BT4_TARGET_ROWS, 1024: as before) and half the memory is enough: at 1.25x two targets fit in MEM1 again.
+   The textures over it keep saying 1024 rows (rows_view): a 2D-tiled address does not depend on the height, so every
+   shader's coordinates stay as they are; the viewport stays too, and the scissor keeps draws inside the memory. */
+static int sTgRows = 1024;
+
+static int rows_of(int h)
+{
+    static int rows = -1;
+    GX2Surface whole, part;
+    int n;
+    if (rows < 0) {
+        const char *e = getenv("BT4_TARGET_ROWS");
+        rows = e != NULL ? atoi(e) : 512;
+        rows = rows < 448 || rows > 1024 ? 1024 : rows;
+    }
+    n = (h * rows / 1024 + 63) & ~63;
+    if (n >= h) {
+        return h;
+    }
+    surface_init(&whole, sTgW, h, GX2_SURFACE_FORMAT_UNORM_R8, (GX2SurfaceUse)(GX2_SURFACE_USE_TEXTURE | GX2_SURFACE_USE_COLOR_BUFFER), GX2_TILE_MODE_DEFAULT);
+    surface_init(&part, sTgW, n, GX2_SURFACE_FORMAT_UNORM_R8, (GX2SurfaceUse)(GX2_SURFACE_USE_TEXTURE | GX2_SURFACE_USE_COLOR_BUFFER), GX2_TILE_MODE_DEFAULT);
+    if (whole.tileMode != part.tileMode || whole.pitch != part.pitch) { /* (laid out differently: the whole surface) */
+        printf("gx2: targets of %d rows are laid out differently from %d: whole ones\n", n, h);
+        return h;
+    }
+    return n;
+}
+
+static void rows_view(GX2Texture *t)
+{
+    if (sTgRows != sTgH) {
+        t->surface.height = (uint32_t)sTgH;
+        GX2InitTextureRegs(t);
+    }
+}
 static GX2ColorBuffer sCopy[2]; /* the DATE copy and the aux copy of the alpha bytes (R8) */
 static GX2Texture sCopyTex[2];
 static int sCopiesLive;
@@ -495,9 +533,13 @@ static void copies_make(void)
     gpu_wait();
     copies_free();
     sFromPool = 1; /* (target-sized too: from the pool) */
-    sCopiesLive = colour_init(&sCopy[0], &sCopyTex[0], sTgW, sTgH, GX2_SURFACE_FORMAT_UNORM_R8, COMP_R001) &&
-                  colour_init(&sCopy[1], &sCopyTex[1], sTgW, sTgH, GX2_SURFACE_FORMAT_UNORM_R8, COMP_R001);
+    sCopiesLive = colour_init(&sCopy[0], &sCopyTex[0], sTgW, sTgRows, GX2_SURFACE_FORMAT_UNORM_R8, COMP_R001) &&
+                  colour_init(&sCopy[1], &sCopyTex[1], sTgW, sTgRows, GX2_SURFACE_FORMAT_UNORM_R8, COMP_R001);
     sFromPool = 0;
+    if (sCopiesLive) {
+        rows_view(&sCopyTex[0]);
+        rows_view(&sCopyTex[1]);
+    }
 }
 
 /* ---- the frame in flight -------------------------------------------------------------------------------- */
@@ -546,15 +588,19 @@ static void frames_done(uint32_t frame)
    18 the picture onto a screen, 19 the game's own HUD over it (14 and 15 are then the rest of each screen) */
 extern void GX2SampleBottomGPUCycle(uint64_t *at);
 extern OSTime GX2GPUTimeToCPUTime(uint64_t cycles);
-#define MARKS 512
+#define MARKS 1024
 static uint64_t sMark[2][MARKS] __attribute__((aligned(64)));
 static uint8_t sMarkKind[2][MARKS];
+static char (*sMarkNote[2])[96]; /* BT4_GPU_MARKS=2: what each run was; one picture in 120 told run by run */
 static uint32_t sMarkN[2], sMarkPic, sMarkLost, sMarkWait;
 int gx2rt_marks_on(void)
 {
     static int on = -1;
     if (on < 0) {
-        on = getenv("BT4_GPU_MARKS") != NULL && atoi(getenv("BT4_GPU_MARKS")) != 0;
+        on = getenv("BT4_GPU_MARKS") != NULL ? atoi(getenv("BT4_GPU_MARKS")) : 0;
+        if (on == 2 && ((sMarkNote[0] = calloc(MARKS, 96)) == NULL || (sMarkNote[1] = calloc(MARKS, 96)) == NULL)) {
+            on = 1;
+        }
     }
     return on;
 }
@@ -571,6 +617,12 @@ void gx2rt_mark(int kind)
     sMarkKind[sMarkPic][n] = (uint8_t)kind;
     sMarkN[sMarkPic] = n + 1;
     GX2SampleBottomGPUCycle(&sMark[sMarkPic][n]);
+}
+void gx2rt_mark_note(const char *what) /* (of the run the next mark ends) */
+{
+    if (sMarkN[sMarkPic] < MARKS) {
+        snprintf(sMarkNote[sMarkPic][sMarkN[sMarkPic]], 96, "%s", what);
+    }
 }
 /* (after gx2rt_frame_retire's wait: the picture before the one just handed over is done, its swap may not be) */
 static void marks_take(void)
@@ -591,6 +643,14 @@ static void marks_take(void)
                 printf("gpu marks: mark %u of kind %u reads %016llX\n", (unsigned)k, sMarkKind[pic][k], (unsigned long long)sMark[pic][k]);
             }
             d = 0;
+        }
+        if (sMarkNote[0] != NULL) {
+            static uint32_t told;
+            told += k == 0;
+            if (told % 120 == 60 && d >= 100) {
+                printf("gpu run: kind %u %u us %s\n", sMarkKind[pic][k], (unsigned)d, sMarkNote[pic][k]);
+            }
+            sMarkNote[pic][k][0] = 0;
         }
         us[sMarkKind[pic][k]] += (uint64_t)d;
         cnt[sMarkKind[pic][k]]++;
@@ -718,8 +778,8 @@ int gx2rt_target_create(int i)
     gx2rt_target_free(i);
     t = &sTgt[i];
     sFromPool = 1;
-    if (!colour_init(&t->col, &t->colTex, sTgW, sTgH, GX2_SURFACE_FORMAT_UNORM_R8_G8_B8_A8, COMP_RGBA) ||
-        !colour_init(&t->aux, &t->auxTex, sTgW, sTgH, GX2_SURFACE_FORMAT_UNORM_R8, COMP_R001)) {
+    if (!colour_init(&t->col, &t->colTex, sTgW, sTgRows, GX2_SURFACE_FORMAT_UNORM_R8_G8_B8_A8, COMP_RGBA) ||
+        !colour_init(&t->aux, &t->auxTex, sTgW, sTgRows, GX2_SURFACE_FORMAT_UNORM_R8, COMP_R001)) {
         sFromPool = 0;
         target_release(t->col.surface.image, t->col.surface.imageSize);
         target_release(t->aux.surface.image, t->aux.surface.imageSize);
@@ -728,7 +788,7 @@ int gx2rt_target_create(int i)
     }
     sFromPool = 0;
     memset(&t->dep, 0, sizeof t->dep);
-    surface_init(&t->dep.surface, sTgW, sTgH, GX2_SURFACE_FORMAT_FLOAT_X8_X24,
+    surface_init(&t->dep.surface, sTgW, sTgRows, GX2_SURFACE_FORMAT_FLOAT_X8_X24,
                  (GX2SurfaceUse)(GX2_SURFACE_USE_DEPTH_BUFFER | GX2_SURFACE_USE_TEXTURE), GX2_TILE_MODE_DEFAULT);
     t->dep.viewNumSlices = 1;
     t->dep.depthClear = 0.0f;
@@ -745,6 +805,9 @@ int gx2rt_target_create(int i)
         t->depTex.surface.use = (GX2SurfaceUse)(GX2_SURFACE_USE_DEPTH_BUFFER | GX2_SURFACE_USE_TEXTURE);
         GX2InitTextureRegs(&t->depTex);
     }
+    rows_view(&t->colTex);
+    rows_view(&t->auxTex);
+    rows_view(&t->depTex);
     t->live = 1;
     return 1;
 }
@@ -753,6 +816,7 @@ void gx2rt_targets_resize(int w, int h)
 {
     sTgW = w;
     sTgH = h;
+    sTgRows = rows_of(h);
     copies_make();
 }
 
@@ -1242,6 +1306,94 @@ static void set_images(Target *t, void *col, void *aux)
     t->auxTex.surface.image = aux;
 }
 
+/* BT4_DEPTH_MEM1 (on unless =0): a shown target's depth goes to MEM1 with its colours when there is room. It is not
+   copied, either way: it is cleared as it goes in, and the game clears the depth it draws with in every picture (at
+   most one picture is drawn without what was there, the first after a change of screen). */
+static int depth_mem1_on(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        on = getenv("BT4_DEPTH_MEM1") == NULL || atoi(getenv("BT4_DEPTH_MEM1")) != 0;
+    }
+    return on;
+}
+
+static void depth_image(Target *t, void *image)
+{
+    t->dep.surface.image = image;
+    t->depTex.surface.image = image;
+    GX2InitDepthBufferRegs(&t->dep);
+}
+
+static void depth_home(Target *t)
+{
+    if (t->m2dep != NULL) {
+        depth_image(t, t->m2dep);
+        t->m2dep = NULL;
+    }
+}
+
+static void depths_to_mem1(void)
+{
+    int i;
+    for (i = 0; i < GX2RT_MAX_TARGETS && depth_mem1_on(); i++) {
+        Target *t = &sTgt[i];
+        void *dep;
+        if (!t->live || !t->mem1 || t->m2dep != NULL) {
+            continue;
+        }
+        dep = GfxHeapAllocMEM1(t->dep.surface.imageSize, t->dep.surface.alignment);
+        printf("gx2: MEM1: target %d's depth %s (%u KB)\n", i, dep != NULL ? "too" : "has no room", (unsigned)(t->dep.surface.imageSize >> 10));
+        if (dep != NULL) {
+            GX2Invalidate((GX2InvalidateMode)(GX2_INVALIDATE_MODE_DEPTH_BUFFER | GX2_INVALIDATE_MODE_TEXTURE),
+                          t->dep.surface.image, t->dep.surface.imageSize);
+            t->m2dep = t->dep.surface.image;
+            depth_image(t, dep);
+            GX2ClearDepthStencilEx(&t->dep, 0.0f, 0, GX2_CLEAR_FLAGS_BOTH);
+        }
+    }
+}
+
+/* libwhb keeps a depth buffer for each screen in MEM1 (5 MB), and nothing here draws with depth over a screen: their
+   MEM1 goes back to its heap for the targets, and they stand on one block of MEM2 instead (an address that is real
+   memory, should the GPU ever look). libwhb's release callback frees what their image names, so whb_depths_home
+   leaves none before it runs; it makes them again when the foreground comes back. */
+static void *sWhbDepth;
+static void whb_depths_out(void)
+{
+    GX2DepthBuffer *d[2] = {WHBGfxGetTVDepthBuffer(), WHBGfxGetDRCDepthBuffer()};
+    int k;
+    if (!depth_mem1_on() || d[0] == NULL || d[1] == NULL || d[0]->surface.image == NULL || d[0]->surface.image == sWhbDepth) {
+        return;
+    }
+    if (sWhbDepth == NULL) {
+        uint32_t size = d[0]->surface.imageSize > d[1]->surface.imageSize ? d[0]->surface.imageSize : d[1]->surface.imageSize;
+        if ((sWhbDepth = target_alloc(d[0]->surface.alignment > d[1]->surface.alignment ? d[0]->surface.alignment : d[1]->surface.alignment, size)) == NULL) {
+            return;
+        }
+    }
+    gpu_wait();
+    for (k = 0; k < 2; k++) {
+        if (d[k]->surface.image != NULL && d[k]->surface.image != sWhbDepth) {
+            GfxHeapFreeMEM1(d[k]->surface.image);
+            d[k]->surface.image = sWhbDepth;
+        }
+    }
+    printf("gx2: MEM1: the screens' own depth buffers out of it (%u + %u KB)\n", (unsigned)(d[0]->surface.imageSize >> 10),
+           (unsigned)(d[1]->surface.imageSize >> 10));
+}
+
+static void whb_depths_home(void) /* (before libwhb's release callback) */
+{
+    GX2DepthBuffer *d[2] = {WHBGfxGetTVDepthBuffer(), WHBGfxGetDRCDepthBuffer()};
+    int k;
+    for (k = 0; k < 2; k++) {
+        if (sWhbDepth != NULL && d[k] != NULL && d[k]->surface.image == sWhbDepth) {
+            d[k]->surface.image = NULL;
+        }
+    }
+}
+
 /* a target freed while in MEM1 (gx2rt_target_free, the GPU idle): its MEM1 back to libwhb's heap if it is still
    there, its own images in place again */
 static void mem1_drop(Target *t)
@@ -1252,7 +1404,11 @@ static void mem1_drop(Target *t)
     if (whb_mem1_alive()) {
         GfxHeapFreeMEM1(t->col.surface.image);
         GfxHeapFreeMEM1(t->aux.surface.image);
+        if (t->m2dep != NULL) {
+            GfxHeapFreeMEM1(t->dep.surface.image);
+        }
     }
+    depth_home(t);
     set_images(t, t->m2col, t->m2aux);
     t->mem1 = 0;
     sMem1Count--;
@@ -1267,6 +1423,7 @@ void gx2rt_target_mem1(int i)
         return;
     }
     t = &sTgt[i];
+    whb_depths_out();
     c = t->col.surface;
     a = t->aux.surface;
     if ((c.image = GfxHeapAllocMEM1(c.imageSize, c.alignment)) == NULL ||
@@ -1287,9 +1444,12 @@ void gx2rt_target_mem1(int i)
     set_images(t, c.image, a.image);
     t->mem1 = 1;
     sMem1Count++;
+    if (sMem1Count == 2) { /* (the colours of both first: at 1.25x a depth took the second one's room) */
+        depths_to_mem1();
+    }
     target_done(i);
-    if (sCur == i) {
-        restore(); /* (bound: its colour buffers set again at their new address) */
+    if (sCur >= 0) {
+        restore(); /* (the bound one's buffers set again at their new address) */
     }
     printf("gx2: MEM1: target %d's colour at %p, alpha bytes at %p (%d in MEM1)\n", i, c.image, a.image, sMem1Count);
 }
@@ -1312,10 +1472,12 @@ static void mem1_give_back(void)
         DCFlushRange(t->m2col, t->col.surface.imageSize);
         DCFlushRange(t->m2aux, t->aux.surface.imageSize);
         set_images(t, t->m2col, t->m2aux);
+        depth_home(t);
         t->mem1 = 0;
         n++;
     }
     sMem1Count = 0;
+    whb_depths_home();
     if (n > 0) {
         sRebind = 1;
         printf("gx2: MEM1: %d targets copied back to MEM2 for the release (%u ms)\n", n,
@@ -1508,9 +1670,9 @@ static void apply(void)
         if (x < 0) { w += x; x = 0; }
         if (y < 0) { h += y; y = 0; }
         if (x + w > sTgW) { w = sTgW - x; }
-        if (y + h > sTgH) { h = sTgH - y; }
+        if (y + h > sTgRows) { h = sTgRows - y; }
         if (w < 0 || x >= sTgW) { x = 0, w = 0; }
-        if (h < 0 || y >= sTgH) { y = 0, h = 0; }
+        if (h < 0 || y >= sTgRows) { y = 0, h = 0; }
         GX2SetScissor((uint32_t)x, (uint32_t)y, (uint32_t)w, (uint32_t)h);
     }
     {
@@ -1764,7 +1926,7 @@ void gx2rt_fb_blit(int k, int target)
     GX2SetTargetChannelMasks(GX2_CHANNEL_MASK_RGBA, (GX2ChannelMask)0, (GX2ChannelMask)0, (GX2ChannelMask)0,
                              (GX2ChannelMask)0, (GX2ChannelMask)0, (GX2ChannelMask)0, (GX2ChannelMask)0);
     GX2SetDepthOnlyControl(FALSE, FALSE, GX2_COMPARE_FUNC_ALWAYS);
-    GX2SetScissor(0, 0, (uint32_t)sTgW, (uint32_t)sTgH);
+    GX2SetScissor(0, 0, (uint32_t)sTgW, (uint32_t)sTgRows);
     GX2SetPixelTexture(&sFb[k], (uint32_t)p->samp[0]);
     GX2SetPixelSampler(&sSamp[7], (uint32_t)p->samp[0]);
     GX2SetPixelUniformBlock((uint32_t)p->pLoc, (uint32_t)p->pSize, sPresentU);

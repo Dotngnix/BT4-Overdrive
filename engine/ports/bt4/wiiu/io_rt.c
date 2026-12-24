@@ -243,6 +243,7 @@ static int sPadsInit;
 
 /* BT4_PAD_SCRIPT=<file> (env.txt): presses for controller 1 (slot 1, as a Pro Controller), added to what it really
    has, for trying the game without hands. Lines "<ms from start> <names joined by +> <ms held>", '#' comments.
+   BT4_PAD_SCRIPT==<ms name ms,ms name ms,...>: the lines themselves, with commas between them (a package's env.txt).
    Names: the SDL buttons (south east west north back guide start lstick rstick lshoulder rshoulder up down left
    right), the triggers lt rt, and the left stick pushed fully: lx- lx+ ly- ly+ (ly- is up). */
 typedef struct Press {
@@ -253,6 +254,20 @@ static Press *sScript;
 static int sScriptCount, sScriptOn = -1;
 static OSTime sStart;
 
+static int script_line(char *line, size_t size, FILE *fp, const char **text)
+{
+    size_t n = strcspn(*text, ",");
+    if (fp != NULL) {
+        return fgets(line, (int)size, fp) != NULL;
+    }
+    if (**text == '\0') {
+        return 0;
+    }
+    snprintf(line, size, "%.*s", (int)n, *text);
+    *text += n + ((*text)[n] == ',');
+    return 1;
+}
+
 static void script_load(void)
 {
     static const char *const names[] = {"south", "east", "west", "north", "back", "guide", "start", "lstick", "rstick",
@@ -262,10 +277,12 @@ static void script_load(void)
     FILE *fp;
     sScriptOn = 0;
     sStart = OSGetTime();
-    if (path == NULL || (fp = fopen(path, "r")) == NULL) {
+    fp = NULL;
+    if (path == NULL || (path[0] != '=' && (fp = fopen(path, "r")) == NULL)) {
         return;
     }
-    while (fgets(line, sizeof line, fp) != NULL) {
+    path += path[0] == '=';
+    while (script_line(line, sizeof line, fp, &path)) {
         unsigned at, hold;
         char what[200], *tok, *save;
         Press *n, p;
@@ -295,9 +312,11 @@ static void script_load(void)
         sScript = n;
         sScript[sScriptCount++] = p;
     }
-    fclose(fp);
+    if (fp != NULL) {
+        fclose(fp);
+    }
     sScriptOn = sScriptCount > 0;
-    printf("io_rt: pad script %s: %d presses\n", path, sScriptCount);
+    printf("io_rt: pad script: %d presses\n", sScriptCount);
 }
 
 static void script_apply(Pad *p)
@@ -451,17 +470,163 @@ static void pad_read_real(int slot)
     }
 }
 
-/* + and - together (START and SELECT) show or hide the frames-per-second counter (hud_gx2.inc), once a press, and the game sees
-   neither until both are let go. As two fingers never land on the same instant, one of them alone reaches the game 80 ms
-   late (a shorter tap: whole, after it), or the first would have opened the pause menu. */
-static volatile int sFpsOn = -1;
+/* + and - together (START and SELECT) open the port's options (options_menu.inc draws them), and close them. While they are
+   open the game's pads are at rest, and after it each until its buttons are let go. A fight is paused first, by a START of
+   the pad that opened them. The game sees neither of the two buttons until both are let go: as two fingers never land on
+   the same instant, one of them alone reaches it 80 ms late (a shorter tap: whole, after it), or the first would have
+   opened the pause menu. */
+extern int Port_Setting(const char *name, int def);        /* plat_settings.c */
+extern void Port_SettingSave(const char *name, int value);
+/* The game's side takes a pointer parameter as an address in its window (wpl_le.cpp -wpl-window): with this side's own,
+   every name read as "" and all the options were one entry without a name, lost at the next start. */
+extern unsigned wpl_window;
+static const char *game_str(const char *s) { return (const char *)((uintptr_t)s - wpl_window); }
+static int setting(const char *name, int def) { return Port_Setting(game_str(name), def); }
+static void setting_save(const char *name, int value) { Port_SettingSave(game_str(name), value); }
+extern void Port_SettingsWrite(void);
+extern void Port_FightScale(int percent);                  /* gs_draw.c */
+extern int PortMenuModern_On(void);                        /* menu_modern.c */
+extern void PortMenuModern_Set(int on);
+extern int PortUnlock_Get(void);                           /* menu_modern.c: 0 no, 1 sure?, 2 asked, 3 done */
+extern void PortUnlock_Set(int v);
+extern int optmods_page(void);                             /* mods_menu.inc: 0 no, 1 the mods, 2 one's settings */
+extern void optmods_open(int open), optmods_key(int hit);  /* hit: 1 up 2 down 4 left 8 right 16 ok 32 back */
+extern int Port_FightRunning(void);                        /* src/battle/hud_e_d.c */
+
+static volatile int sFpsOn = -1, sScale = -1, sHudStyle = -1, sOptOpen, sOptCur;
+enum { OPT_FPS, OPT_UI, OPT_HUD, OPT_SCALE, OPT_MODS, OPT_UNLOCK, OPT_ROWS };
+static const int kScales[] = {75, 100, 125, 150}; /* the fights' resolution, in hundredths of 512 x 448 (200: 6 to 12 pictures/s) */
+#define HUD_STYLES 6 /* the fight's HUD: 0 the game's, 1 the modern one, then hud_modern.inc's others (its HUD_*) */
+#define SCALES ((int)(sizeof kScales / sizeof kScales[0]))
+static uint32_t sOptPrev[IORT_PADS];  /* what each pad had down */
+static int sOptQuiet[IORT_PADS];      /* nothing from this pad until it has nothing down */
+static OSTime sOptPause[IORT_PADS];   /* the START that pauses the fight, until then */
 
 int iort_fps_on(void)
 {
     if (sFpsOn < 0) {
-        sFpsOn = getenv("BT4_FPS") == NULL || atoi(getenv("BT4_FPS")) != 0;
+        /* off at the first start; what was chosen in the options stays. BT4_FPS=1: on until something is chosen */
+        sFpsOn = setting("show_fps", getenv("BT4_FPS") != NULL && atoi(getenv("BT4_FPS")) != 0) != 0;
     }
     return sFpsOn;
+}
+int iort_scale(void)
+{
+    if (sScale < 0) {
+        int k, v = setting("fight_scale", 100);
+        sScale = 100;
+        for (k = 0; k < SCALES; k++) {
+            sScale = kScales[k] == v ? v : sScale;
+        }
+    }
+    return sScale;
+}
+int iort_hud_style(void)
+{
+    if (sHudStyle < 0) {
+        /* BT4_HUD_STYLE / BT4_MODERN_HUD: this one until something is chosen. A settings file from before the styles
+           has only "modern_hud" (0 or 1): those are the first two */
+        const char *e = getenv("BT4_HUD_STYLE") != NULL ? getenv("BT4_HUD_STYLE") : getenv("BT4_MODERN_HUD");
+        int v = e != NULL ? atoi(e) : setting("hud_style", -1);
+        sHudStyle = v >= 0 && v < HUD_STYLES ? v : setting("modern_hud", 1) != 0;
+    }
+    return sHudStyle;
+}
+static void hud_step(int by)
+{
+    sHudStyle = (iort_hud_style() + by + HUD_STYLES) % HUD_STYLES;
+    setting_save("hud_style", sHudStyle);
+}
+static void scale_step(int by)
+{
+    int k = 0;
+    while (k + 1 < SCALES && kScales[k] < iort_scale()) {
+        k++;
+    }
+    sScale = kScales[(k + by + SCALES) % SCALES];
+    setting_save("fight_scale", sScale);
+    Port_FightScale(sScale);
+}
+int iort_options_open(void) { return sOptOpen; }
+int iort_options_cur(void) { return sOptCur; }
+
+static void options_set(int open, int slot, OSTime now)
+{
+    int k;
+    sOptOpen = open;
+    optmods_open(0);
+    for (k = 0; k < IORT_PADS; k++) {
+        sOptPrev[k] = ~0u; /* (what is down already does not count) */
+        sOptQuiet[k] = 1;
+        sOptPause[k] = 0;
+    }
+    if (open) {
+        sOptCur = 0;
+        if (Port_FightRunning()) {
+            sOptPause[slot] = now + (OSTime)OSMillisecondsToTicks(150);
+        }
+    } else {
+        if (PortUnlock_Get() == 1) {
+            PortUnlock_Set(0);
+        }
+        Port_SettingsWrite();
+    }
+    printf("io_rt: options %s by pad %d (really down: %X): FPS %d, new menus %d, HUD %d, scale %d\n", open ? "opened" : "closed", slot,
+           (unsigned)sReal[slot].buttons, iort_fps_on(), PortMenuModern_On(), iort_hud_style(), iort_scale());
+}
+
+/* the pad `p` for the options; what it leaves of it is what the game gets */
+static void options_pad(int slot, Pad *p, OSTime now)
+{
+    uint32_t down = p->buttons, hit;
+    if (!sOptOpen && !sOptQuiet[slot]) {
+        return;
+    }
+    if (sOptOpen) {
+        down |= p->axis[1] < -16000 ? BIT(B_UP) : p->axis[1] > 16000 ? BIT(B_DOWN) : 0;
+        down |= p->axis[0] < -16000 ? BIT(B_LEFT) : p->axis[0] > 16000 ? BIT(B_RIGHT) : 0;
+        hit = down & ~sOptPrev[slot];
+        sOptPrev[slot] = down;
+        if (optmods_page()) {
+            optmods_key((hit & BIT(B_UP) ? 1 : 0) | (hit & BIT(B_DOWN) ? 2 : 0) | (hit & BIT(B_LEFT) ? 4 : 0) | (hit & BIT(B_RIGHT) ? 8 : 0) |
+                        (hit & (BIT(B_SOUTH) | BIT(B_EAST)) ? 16 : 0) | (hit & BIT(B_NORTH) ? 32 : 0));
+            hit &= BIT(B_START); /* (+ closes it all) */
+        }
+        if (hit & (BIT(B_UP) | BIT(B_DOWN))) {
+            if (PortUnlock_Get() == 1) {
+                PortUnlock_Set(0);
+            }
+            sOptCur = (sOptCur + (hit & BIT(B_UP) ? OPT_ROWS - 1 : 1)) % OPT_ROWS;
+        }
+        if (hit & (BIT(B_LEFT) | BIT(B_RIGHT) | BIT(B_SOUTH) | BIT(B_EAST))) {
+            if (sOptCur == OPT_UNLOCK) { /* (twice, and with a button: it cannot be undone) */
+                if (PortUnlock_Get() < 2 && (hit & (BIT(B_SOUTH) | BIT(B_EAST)))) {
+                    PortUnlock_Set(PortUnlock_Get() + 1);
+                }
+            } else if (sOptCur == OPT_MODS) {
+                if (hit & (BIT(B_SOUTH) | BIT(B_EAST))) {
+                    optmods_open(1);
+                }
+            } else if (sOptCur == OPT_SCALE) {
+                scale_step(hit & BIT(B_LEFT) ? -1 : 1);
+            } else if (sOptCur == OPT_HUD) {
+                hud_step(hit & BIT(B_LEFT) ? -1 : 1);
+            } else if (sOptCur == OPT_FPS) {
+                sFpsOn = !iort_fps_on();
+                setting_save("show_fps", sFpsOn);
+            } else { /* the menus alone (it also writes the old "modern_hud", which must not decide the HUD any more) */
+                setting_save("hud_style", iort_hud_style());
+                PortMenuModern_Set(!PortMenuModern_On());
+            }
+        }
+        if (hit & (BIT(B_NORTH) | BIT(B_START))) {
+            options_set(0, slot, now);
+        }
+    } else if (p->buttons == 0) {
+        sOptQuiet[slot] = 0;
+    }
+    p->buttons = now < sOptPause[slot] ? BIT(B_START) : 0;
+    memset(p->axis, 0, sizeof p->axis);
 }
 
 typedef struct {
@@ -471,14 +636,14 @@ typedef struct {
     uint32_t tapped;
 } Combo;
 
-static uint32_t combo_filter(Combo *c, uint32_t buttons, OSTime now)
+static uint32_t combo_filter(Combo *c, uint32_t buttons, OSTime now, int slot)
 {
     const uint32_t both = BIT(B_START) | BIT(B_BACK), down = buttons & both;
     const OSTime wait = (OSTime)OSMillisecondsToTicks(80);
     uint32_t out = 0;
     if (down == both) {
         if (!c->combo) {
-            sFpsOn = !iort_fps_on();
+            options_set(!sOptOpen, slot, now);
         }
         c->combo = 1;
         c->held = c->tapped = 0;
@@ -508,15 +673,24 @@ static uint32_t combo_filter(Combo *c, uint32_t buttons, OSTime now)
 static void pad_read(int slot)
 {
     static Combo combo[IORT_PADS];
+    static int noPads = -1;
+    OSTime now;
     if (sScriptOn < 0) {
         script_load();
     }
-    pad_read_real(slot);
+    if (noPads < 0) {
+        noPads = getenv("BT4_NO_PADS") != NULL && atoi(getenv("BT4_NO_PADS")) != 0; /* (measuring: only the script's presses) */
+    }
+    if (!noPads) {
+        pad_read_real(slot);
+    }
     sPad[slot] = sReal[slot];
     if (slot == 1 && sScriptOn) {
         script_apply(&sPad[slot]);
     }
-    sPad[slot].buttons = combo_filter(&combo[slot], sPad[slot].buttons, OSGetSystemTime());
+    now = OSGetSystemTime();
+    sPad[slot].buttons = combo_filter(&combo[slot], sPad[slot].buttons, now, slot);
+    options_pad(slot, &sPad[slot], now);
 }
 
 int iort_pad_kind(int slot)

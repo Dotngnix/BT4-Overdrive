@@ -1,0 +1,471 @@
+WiiU-PORT-LAB: The fight's vector maths in the processor's paired singles, and less of it done twice
+The matrix products (wiiu/vec_rt.c, native), an aura flame's distances to the body's nodes and a bounds record's eight corners two components at a time, rounding toward zero: bit for bit the PS2 model's, checked on the console with BT4_FASTVEC_CHECK=1. A node's rotation matrix kept while its quaternion does not change (a fighter's matrices are built five times a tick). The emulated float unit's root, division and comparisons in 32 bits (wiiu/bench/test_ps2_float.c). The next block of the draw list prefetched while one is copied.
+
+--- a/src/port/vu0_a.c
++++ b/src/port/vu0_a.c
+@@ -275,26 +275,32 @@
+ /* sqrt(|a|), truncated. */
+ uint32_t RefVu0_SqrtBits(uint32_t a) {
+     uint32_t ea = (a >> 23) & 0xFF;
+-    uint64_t n, r, bit;
+-    int32_t e;
++    uint32_t n, r, rem;
++    int32_t e, i;
+ 
+     if (ea == 0) {
+         return 0;
+     }
+     e = (int32_t)ea - 127;
+-    n = (uint64_t)((a & 0x7FFFFF) | 0x800000);
++    n = (a & 0x7FFFFF) | 0x800000;
+     if (e & 1) {
+         n <<= 1;
+         e -= 1;
+     }
+-    n <<= 23; /* 2^46 <= n < 2^48, root in [2^23, 2^24) */
++    /* the root in [2^23, 2^24) of n << 23, 2^46 <= n << 23 < 2^48, digit by digit (WiiU-PORT-LAB: in 32 bits, two of
++       n's bits brought down a step: the remainder never passes twice the root. The loop had everything in 64, on a
++       32-bit processor; the same for every operand: wiiu/bench/test_ps2_float.c) */
++    n <<= 7; /* its 48 bits: these 32 from bit 47 down, then zeros */
+     r = 0;
+-    for (bit = (uint64_t)1 << 46; bit != 0; bit >>= 2) {
+-        if (n >= r + bit) {
+-            n -= r + bit;
+-            r = (r >> 1) + bit;
+-        } else {
+-            r >>= 1;
++    rem = 0;
++    for (i = 0; i < 24; i++) {
++        uint32_t t = (r << 2) | 1;
++        rem = (rem << 2) | (n >> 30);
++        n <<= 2;
++        r <<= 1;
++        if (rem >= t) {
++            rem -= t;
++            r |= 1;
+         }
+     }
+     return ((uint32_t)(e / 2 + 127) << 23) | ((uint32_t)r & 0x7FFFFF);
+@@ -1610,11 +1616,15 @@
+     return 1;
+ }
+ static void mtx_mul_ref(RefMtx44 *dst, RefMtx44 *a, RefMtx44 *b);
++/* On the Wii U: the product alone, in paired singles (wiiu/vec_rt.c). vf4-11, ACC and the flags are not written: no
++   function here or in vu0_b.c reads one of them before writing it (the status register is cleared before each
++   sequence that tests it), so what this one leaves is never seen. */
++extern int Port_VecMtxMul(uint32_t *dst, const uint32_t *a, const uint32_t *b) __attribute__((weak));
+ void Ref_Mtx_Mul(RefMtx44 *dst, RefMtx44 *a, RefMtx44 *b) {
+     if (gFastvecCheck) {
+         RefVu0State before = gRefVu0, fast;
+-        uint32_t in[32], outFast[16];
+-        int done;
++        uint32_t in[32], outFast[16], outVec[16];
++        int done, vec = Port_VecMtxMul != NULL && Port_VecMtxMul(outVec, (const uint32_t *)a, (const uint32_t *)b);
+         memcpy(in, a, 64);
+         memcpy(in + 16, b, 64);
+         done = mtx_mul_fast(dst, a, b);
+@@ -1626,7 +1636,7 @@
+             memcpy(b, in + 16, 64);
+             mtx_mul_ref(dst, a, b);
+             gFastvecMtxChecked++;
+-            if (memcmp(&fast, &gRefVu0, sizeof fast) != 0 || memcmp(outFast, dst, 64) != 0) {
++            if (memcmp(&fast, &gRefVu0, sizeof fast) != 0 || memcmp(outFast, dst, 64) != 0 || (vec && memcmp(outVec, dst, 64) != 0)) {
+                 gFastvecMtxDiffer++;
+             }
+             return;
+@@ -1634,6 +1644,9 @@
+         mtx_mul_ref(dst, a, b);
+         return;
+     }
++    if (Port_VecMtxMul != NULL && !mode(0) && !mode(2) && Port_VecMtxMul((uint32_t *)dst, (const uint32_t *)a, (const uint32_t *)b)) {
++        return;
++    }
+     if (!mtx_mul_fast(dst, a, b)) {
+         mtx_mul_ref(dst, a, b);
+     }
+--- a/src/battle/eft_n.c
++++ b/src/battle/eft_n.c
+@@ -144,8 +144,46 @@
+ 
+ /* Alpha factor (0.5..1) of a flame corner: it falls off when the corner is close to the body, measured by the
+    distance to the two nearest of seven model nodes. */
++#ifdef PORT
++/* WiiU-PORT-LAB: the seven squared distances at once (wiiu/vec_rt.c; 0: not done) and the two nearest, compared as
++   integers: a squared distance is never negative, so its bits order as its value does; the -1.0 of an empty place is
++   the only negative one. The loop is the one below. Four corners a flame, seven nodes each: 9 % of the game thread in
++   a 2 against 2 fight. BT4_FASTVEC_CHECK=1: both ways, compared. */
++extern int Port_VecDistSq(const u32 *p, const u32 *q, u32 n, u32 *out) __attribute__((weak));
++extern int gFastvecCheck __attribute__((weak));
++extern unsigned gFastvecChecked __attribute__((weak)), gFastvecDiffer __attribute__((weak));
++static s32 EftAura_NearestTwo(Vec4 *pos, Vec4 *nodes, f32 *best) {
++    s32 d[7], dist, i, b0 = -1, b1 = -1;
++
++    if (Port_VecDistSq == NULL || !Port_VecDistSq((const u32 *)pos, (const u32 *)nodes, 7, (u32 *)d)) {
++        return 0;
++    }
++    dist = d[0];
++    for (i = 0; i < 7; i++) {
++        if (d[i] < dist) {
++            dist = d[i];
++        }
++        if (b0 < 0) {
++            b0 = dist;
++        } else if (dist < b0) {
++            b1 = b0;
++            b0 = dist;
++        } else if (b1 < 0 || dist < b1) {
++            b1 = dist;
++        }
++    }
++    ((s32 *)best)[0] = b0;
++    ((s32 *)best)[1] = b1;
++    return 1;
++}
++#endif
++
+ f32 EftAura_GetNodeFade(s32 objId, Vec4 *pos, Vec4 *nodes, f32 scale) {
+     Vec4 d;
++#ifdef PORT
++    f32 quick[2];
++    s32 done = EftAura_NearestTwo(pos, nodes, quick);
++#endif
+     f32 best[2] = { -1.0f, -1.0f };
+     f32 dist;
+     f32 ratio;
+@@ -154,6 +192,12 @@
+ 
+     dist = 0.0f;
+     ratio = 1.0f;
++#ifdef PORT
++    if (done && !gFastvecCheck) {
++        best[0] = quick[0];
++        best[1] = quick[1];
++    } else
++#endif
+     for (i = 0; i < 7; i++) {
+         Vec4_Sub(&d, pos, &nodes[i]);
+         if (i == 0) {
+@@ -180,6 +224,12 @@
+             best[1] = dist;
+         }
+     }
++#ifdef PORT
++    if (done && gFastvecCheck) {
++        gFastvecChecked++;
++        gFastvecDiffer += ((s32 *)best)[0] != ((s32 *)quick)[0] || ((s32 *)best)[1] != ((s32 *)quick)[1];
++    }
++#endif
+     best[0] = sqrtf(best[0]);
+     best[1] = sqrtf(best[1]);
+     dist = best[0] * gEftAuraPrm->unk18 + best[1] * (1.0f - gEftAuraPrm->unk18);
+--- a/src/battle/btl_obj.c
++++ b/src/battle/btl_obj.c
+@@ -609,6 +609,12 @@
+     for(actor=0;actor<10;++actor)if(gTagCharaWork[actor]!=NULL){Heap_Free(gTagCharaWork[actor]);gTagCharaWork[actor]=NULL;}
+ }
+ 
++/* WiiU-PORT-LAB: the eight corners of a bounds record through its node's matrix into the box, at once: they share their
++   products (wiiu/vec_rt.c; 0: not done). BT4_FASTVEC_CHECK=1: both ways, compared. */
++extern int Port_VecBoxCorners(u32 *box, const u32 *m, const u32 *c, const u32 *e) __attribute__((weak));
++extern int gFastvecCheck __attribute__((weak));
++extern unsigned gFastvecChecked __attribute__((weak)), gFastvecDiffer __attribute__((weak));
++
+ /* Rebuilds the object's world box from the bounds records of its model. */
+ void BtlObj_UpdateBounds(BtlObj *obj, BtlObjState *state) {
+     Vec4 rel;
+@@ -630,6 +636,15 @@
+                 part->active = 1;
+                 Vec3_Sub(&rel, &bound->center, &bound->unk10);
+                 Mtx_MulVec4(&center, &part->mtx, &rel);
++                u32 quick[6];
++                s32 done = 0;
++                if (Port_VecBoxCorners != NULL) {
++                    memcpy(quick, &state->box, sizeof(quick));
++                    done = Port_VecBoxCorners(quick, (const u32 *)&part->mtx, (const u32 *)&center, (const u32 *)&bound->extent);
++                }
++                if (done && !gFastvecCheck) {
++                    memcpy(&state->box, quick, sizeof(quick));
++                } else {
+                 Mtx_Copy(&mtx, &part->mtx);
+                 Vec4_Copy((Vec4 *)mtx.m[3], &center);
+                 Vec4_Set(&ext, bound->extent.x, bound->extent.y, bound->extent.z, 0.0f);
+@@ -657,6 +672,11 @@
+                 ColBox_AddPoint(&state->box, &out[5]);
+                 ColBox_AddPoint(&state->box, &out[6]);
+                 ColBox_AddPoint(&state->box, &out[7]);
++                if (done) {
++                    gFastvecChecked++;
++                    gFastvecDiffer += memcmp(quick, &state->box, sizeof(quick)) != 0;
++                }
++                }
+             } else {
+                 part->active = 0;
+             }
+--- a/src/battle/bobj_a.c
++++ b/src/battle/bobj_a.c
+@@ -1415,6 +1415,27 @@
+     }
+ }
+ 
++#ifdef PORT
++/* WiiU-PORT-LAB: Quat_ToMtx with its last results kept. A fighter's matrices are built five times a tick (after the
++   motion, after each correction of its place, after the head's turn) from the same rotations but for a few nodes: the
++   same quaternion's bits give the same matrix. Found by the node's address; 7 % of the game thread in a 2 against 2
++   fight. */
++static struct { u32 q[4]; u32 m[16]; } sNodeRot[1024];
++static void BtlObjPose_RotToMtx(Mtx44 *out, Quat *q, BobjPart *part) {
++    u32 slot = ((u32)part >> 4) * 2654435761u >> 22;
++    u32 *k = sNodeRot[slot].q, *w = (u32 *)q;
++
++    if (k[0] != w[0] || k[1] != w[1] || k[2] != w[2] || k[3] != w[3] || (w[0] | w[1] | w[2] | w[3]) == 0) {
++        Quat_ToMtx(out, q);
++        memcpy(k, w, 16);
++        memcpy(sNodeRot[slot].m, out, 64);
++        return;
++    }
++    memcpy(out, sNodeRot[slot].m, 64);
++}
++#define Quat_ToMtx(out, q) BtlObjPose_RotToMtx(out, q, part)
++#endif
++
+ /* Local rotation matrix of a node. On a fighter, node 2 gets the extra rotation look.node2, nodes 0x2E / 0x2F
+    are slerped towards look.node2E / node2F, and node 0x31 (the jaw) takes the face's rotation while it talks. */
+ void BtlObjPose_GetNodeMtx(BobjObj *obj, Mtx44 *out, BobjPart *part) {
+@@ -1449,6 +1470,9 @@
+         Quat_ToMtx(out, &q);
+     }
+ }
++#ifdef PORT
++#undef Quat_ToMtx
++#endif
+ 
+ /* Resets the transform: position and rotation 0, scale 1, matrix rebuilt. */
+ void BtlObjXf_Reset(BobjObj *obj) {
+--- a/port/src/gs/gs_core.c
++++ b/port/src/gs/gs_core.c
+@@ -5130,6 +5130,17 @@
+         case 6: data = tag + 4; if (sp > 0) { tadr = stack[--sp]; } else { end = 1; } break;          /* RET */
+         default: data = tag + 4; end = 1; break;                                          /* END */
+         }
++        if (!end) { /* (WiiU-PORT-LAB: the next block's tag, and its data if it lies elsewhere, on their way meanwhile) */
++            const uint32_t *next = (const uint32_t *)Port_Ptr(tadr);
++            if (id == 3) {
++                uint32_t nid = (next[0] >> 28) & 7;
++                if (nid == 3 || nid == 4) {
++                    __builtin_prefetch(Port_Ptr(next[1]));
++                }
++            } else {
++                __builtin_prefetch(next);
++            }
++        }
+         if (sDumpFrame == (int)sFrame) {
+             fprintf(stderr, "  dma tag at %08x: id %u qwc %u addr %08x | %08x %08x (depth %u)\n", (unsigned)Port_Addr(tag), id, qwc, addr, tag[2], tag[3], sp);
+         }
+--- a/port/src/plat_fastvec.c
++++ b/port/src/plat_fastvec.c
+@@ -178,21 +178,14 @@
+  * r: four rows of four singles, v: four singles, out: four singles. Returns 1 if out was written.
+  */
+ #if defined(__PPC__) && !defined(WPL_FASTVEC_NO_RZ)
+-/* WiiU-PORT-LAB: on the Wii U in the processor's single-precision arithmetic, rounding toward zero (FPSCR RN = 1):
+-   an fmuls or fadds so rounded is the exact result cut at 24 bits, the PS2's own, as long as nothing leaves the
+-   ordinary range. That is made sure of beforehand, in integers on the words: every operand a true zero or of
+-   exponent 96..180, so a product is of exponent 65..234, a sum of four of them stays below 2^110, and a sum that
+-   cancels is a multiple of 2^-85 (no subnormal). Anything else goes the way below (mtx_apply_wide). The double
+-   way moved every intermediate result between floating-point and integer registers through memory, which this
+-   processor makes wait (load-hit-store): Port_FastMtxApply was 9 % of the game thread on the console.
++/* WiiU-PORT-LAB: on the Wii U in the processor's paired singles, rounding toward zero (wiiu/vec_rt.c, which says why
++   that is exact and when it gives up); then, or without it (Cemu, ppc Linux), the double way below.
+    BT4_FASTVEC_CHECK=1 compares each one with the double way (wiiu/wiiu_main.c prints the counts). */
++extern int Port_VecMtxApply(const uint32_t *r, const uint32_t *v, uint32_t *out) __attribute__((weak));
+ static int mtx_apply_wide(const uint32_t *r, const uint32_t *v, uint32_t *out);
+ unsigned gFastvecChecked, gFastvecDiffer, gFastvecWide;
+ int gFastvecCheck;
+ 
+-static inline float rz_mul(float a, float b) { float x; __asm__("fmuls %0,%1,%2" : "=f"(x) : "f"(a), "f"(b)); return x; }
+-static inline float rz_add(float a, float b) { float x; __asm__("fadds %0,%1,%2" : "=f"(x) : "f"(a), "f"(b)); return x; }
+-
+ /* Does this processor round toward zero when asked? 1 + (just under one unit of its last place) is 1 that way, the
+    next number up to nearest; if not, the double way. BT4_RZ=0: the double way, without touching FPSCR at all: in
+    Cemu (2.6) a single write to it, even this test's, made the game hang a few minutes in, in Battle_Init (the same
+@@ -219,49 +212,23 @@
+ }
+ 
+ int Port_FastMtxApply(const uint32_t *r, const uint32_t *v, uint32_t *out) {
+-    const float *rf = (const float *)r, *vf = (const float *)v;
+-    float *of = (float *)out;
+-    unsigned bad = 0, k;
+-
+-    for (k = 0; k < 4; k++) {
+-        uint32_t w = v[k];
+-        bad |= ((w & 0x7FFFFFFFu) != 0) & (((w >> 23 & 0xFF) - 96u) > 84u);
+-    }
+-    for (k = 0; k < 16; k++) {
+-        uint32_t w = r[k];
+-        bad |= ((w & 0x7FFFFFFFu) != 0) & (((w >> 23 & 0xFF) - 96u) > 84u);
+-    }
+-    if (bad || !rz_works()) {
+-        gFastvecWide++;
+-        return mtx_apply_wide(r, v, out);
+-    }
+-    /* (RN = 01: toward zero, then back to 00, to nearest, every thread's mode: no mffs/mtfsf of the whole register.
+-       Cemu returned something in mffs that, written back by mtfsf, sent the game thread to a garbage address in
+-       Battle_Init's matrix products a few minutes in) */
+-    __asm__ volatile("mtfsfi 7,1" : : : "memory");
+-    {
+-        float vx = vf[0], vy = vf[1], vz = vf[2], vw = vf[3];
+-        float o0 = rz_add(rz_add(rz_add(rz_mul(rf[0], vx), rz_mul(rf[4], vy)), rz_mul(rf[8], vz)), rz_mul(rf[12], vw));
+-        float o1 = rz_add(rz_add(rz_add(rz_mul(rf[1], vx), rz_mul(rf[5], vy)), rz_mul(rf[9], vz)), rz_mul(rf[13], vw));
+-        float o2 = rz_add(rz_add(rz_add(rz_mul(rf[2], vx), rz_mul(rf[6], vy)), rz_mul(rf[10], vz)), rz_mul(rf[14], vw));
+-        float o3 = rz_add(rz_add(rz_add(rz_mul(rf[3], vx), rz_mul(rf[7], vy)), rz_mul(rf[11], vz)), rz_mul(rf[15], vw));
+-        __asm__ volatile("" : "+f"(o0), "+f"(o1), "+f"(o2), "+f"(o3)); /* (all four done before the mode goes back) */
+-        __asm__ volatile("mtfsfi 7,0" : : : "memory");
+-        if (gFastvecCheck) {
+-            uint32_t w[4];
+-            float c[4] = {o0, o1, o2, o3};
+-            int ok = mtx_apply_wide(r, v, w);
++    if (gFastvecCheck) { /* (out may be v or a row of r: both ways before it is written) */
++        uint32_t w[4], q[4];
++        int ok = mtx_apply_wide(r, v, w);
++        if (Port_VecMtxApply != NULL && Port_VecMtxApply(r, v, q)) {
+             gFastvecChecked++;
+-            if (ok && __builtin_memcmp(w, c, 16) != 0) {
+-                gFastvecDiffer++;
+-            }
++            gFastvecDiffer += !ok || __builtin_memcmp(w, q, 16) != 0;
++        }
++        if (ok) {
++            __builtin_memcpy(out, w, 16);
+         }
+-        of[0] = o0;
+-        of[1] = o1;
+-        of[2] = o2;
+-        of[3] = o3;
++        return ok;
+     }
+-    return 1;
++    if (Port_VecMtxApply != NULL && Port_VecMtxApply(r, v, out)) {
++        return 1;
++    }
++    gFastvecWide++;
++    return mtx_apply_wide(r, v, out);
+ }
+ 
+ static int mtx_apply_wide(const uint32_t *r, const uint32_t *v, uint32_t *out) {
+@@ -433,52 +400,14 @@
+ }
+ 
+ #if defined(__PPC__) && !defined(WPL_FASTVEC_NO_RZ)
+-/* On the Wii U in single precision rounding toward zero, as Port_FastMtxApply (the same chain, the same operand
+-   range check: every step stays ordinary). The 32 operands are read once; the double way above otherwise. */
+ /* (volatile: kept between the two mode changes; a plain asm with only register operands may be moved across them) */
+ static inline float rzv_mul(float a, float b) { float x; __asm__ volatile("fmuls %0,%1,%2" : "=f"(x) : "f"(a), "f"(b)); return x; }
+ static inline float rzv_add(float a, float b) { float x; __asm__ volatile("fadds %0,%1,%2" : "=f"(x) : "f"(a), "f"(b)); return x; }
++#endif
+ 
+ int Port_FastMtxMul(const uint32_t *a, const uint32_t *b, uint32_t *steps) {
+-    const float *af = (const float *)a, *bf = (const float *)b;
+-    float *sf = (float *)steps;
+-    unsigned bad = 0, k;
+-    int i;
+-
+-    for (k = 0; k < 16; k++) {
+-        uint32_t w = a[k], x = b[k];
+-        bad |= ((w & 0x7FFFFFFFu) != 0) & (((w >> 23 & 0xFF) - 96u) > 84u);
+-        bad |= ((x & 0x7FFFFFFFu) != 0) & (((x >> 23 & 0xFF) - 96u) > 84u);
+-    }
+-    if (bad || !rz_works()) {
+-        gFastvecWide++;
+-        return mtx_mul_wide(a, b, steps);
+-    }
+-    {
+-        float a0 = af[0], a1 = af[1], a2 = af[2], a3 = af[3], a4 = af[4], a5 = af[5], a6 = af[6], a7 = af[7];
+-        float a8 = af[8], a9 = af[9], a10 = af[10], a11 = af[11], a12 = af[12], a13 = af[13], a14 = af[14], a15 = af[15];
+-        __asm__ volatile("mtfsfi 7,1" : : : "memory"); /* (toward zero; back to nearest below: see Port_FastMtxApply) */
+-        for (i = 0; i < 4; i++) {
+-            float vx = bf[4 * i], vy = bf[4 * i + 1], vz = bf[4 * i + 2], vw = bf[4 * i + 3];
+-            float p0 = rzv_mul(a0, vx), p1 = rzv_mul(a1, vx), p2 = rzv_mul(a2, vx), p3 = rzv_mul(a3, vx);
+-            float q0 = rzv_add(p0, rzv_mul(a4, vy)), q1 = rzv_add(p1, rzv_mul(a5, vy)), q2 = rzv_add(p2, rzv_mul(a6, vy)), q3 = rzv_add(p3, rzv_mul(a7, vy));
+-            float r0 = rzv_add(q0, rzv_mul(a8, vz)), r1 = rzv_add(q1, rzv_mul(a9, vz)), r2 = rzv_add(q2, rzv_mul(a10, vz)), r3 = rzv_add(q3, rzv_mul(a11, vz));
+-            float o0 = rzv_add(r0, rzv_mul(a12, vw)), o1 = rzv_add(r1, rzv_mul(a13, vw)), o2 = rzv_add(r2, rzv_mul(a14, vw)), o3 = rzv_add(r3, rzv_mul(a15, vw));
+-            float *st = sf + 16 * i;
+-            st[0] = p0, st[1] = p1, st[2] = p2, st[3] = p3;
+-            st[4] = q0, st[5] = q1, st[6] = q2, st[7] = q3;
+-            st[8] = r0, st[9] = r1, st[10] = r2, st[11] = r3;
+-            st[12] = o0, st[13] = o1, st[14] = o2, st[15] = o3;
+-        }
+-        __asm__ volatile("mtfsfi 7,0" : : : "memory"); /* (after every store above: the "memory" keeps them before it) */
+-    }
+-    return 1;
+-}
+-#else
+-int Port_FastMtxMul(const uint32_t *a, const uint32_t *b, uint32_t *steps) {
+     return mtx_mul_wide(a, b, steps);
+ }
+-#endif
+ 
+ /*
+  * WiiU-PORT-LAB: ClipPlane_DistArray of src/port/vu0_b.c, for each of n vertices (pos: the first vertex's position,
+--- a/port/src/softfloat_ps2.c
++++ b/port/src/softfloat_ps2.c
+@@ -43,8 +43,8 @@
+ /* a / b; nearest = 1 rounds to nearest even (the FPU's div.s under PCSX2), 0 truncates (vdiv). */
+ static uint32_t divide(uint32_t a, uint32_t b, int nearest) {
+     uint32_t sign = (a ^ b) & SIGN;
+-    uint64_t n, q, rem;
+-    uint32_t m;
++    uint32_t m, q, rem, mb;
++    int i;
+     int32_t e;
+ 
+     a = in(a);
+@@ -55,11 +55,19 @@
+     if (EXP(a) == 0) {
+         return sign;
+     }
+-    n = (uint64_t)MANT(a) << 26;
+-    q = n / MANT(b);
+-    rem = n % MANT(b);
++    /* WiiU-PORT-LAB: (MANT(a) << 26) / MANT(b) by long division, eight bits a step in 32-bit divisions (the remainder is
++       below 2^24); as one 64-bit division it was a library call, twice, on a 32-bit processor */
++    mb = MANT(b);
++    rem = MANT(a);
++    q = rem >= mb;
++    rem -= q ? mb : 0;
++    for (i = 0; i < 4; i++) {
++        uint32_t s = i < 3 ? 8 : 2, n = rem << s, d = n / mb;
++        q = (q << s) | d;
++        rem = n - d * mb;
++    }
+     e = (int32_t)EXP(a) - (int32_t)EXP(b) + 127;
+-    if (q >= ((uint64_t)1 << 26)) {
++    if (q >= 1u << 26) {
+         rem |= q & 1;
+         q >>= 1;
+     } else {
+@@ -67,7 +75,7 @@
+     }
+     rem |= q & 1; /* q is now in [2^25, 2^26): one more bit goes to the sticky bits */
+     q >>= 1;
+-    m = (uint32_t)(q >> 1); /* 24 bits; q & 1 is the round bit, rem the sticky bits */
++    m = q >> 1; /* 24 bits; q & 1 is the round bit, rem the sticky bits */
+     if (nearest && (q & 1) && (rem != 0 || (m & 1))) {
+         m++;
+         if (m == 0x1000000) {
+@@ -99,8 +107,14 @@
+ uint32_t __negsf2(uint32_t a) { return a ^ SIGN; }
+ 
+ /* Comparisons: every pattern is an ordinary number (c.eq.s / c.lt.s / c.le.s never see "unordered"). */
+-static int cmp(uint32_t a, uint32_t b) {
+-    return RefVu0_LtBits(a, b) ? -1 : RefVu0_LtBits(b, a) ? 1 : 0;
++/* WiiU-PORT-LAB: in place, RefVu0_LtBits's sign and magnitude (it was called both ways) */
++static inline __attribute__((always_inline)) int32_t order(uint32_t a) {
++    int32_t m = (int32_t)(a & ~SIGN);
++    return (a & SIGN) ? -m : m;
++}
++static inline __attribute__((always_inline)) int cmp(uint32_t a, uint32_t b) {
++    int32_t x = order(a), y = order(b);
++    return (x > y) - (x < y);
+ }
+ int __eqsf2(uint32_t a, uint32_t b) { return cmp(a, b); }
+ int __nesf2(uint32_t a, uint32_t b) { return cmp(a, b); }

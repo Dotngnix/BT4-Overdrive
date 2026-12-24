@@ -1,0 +1,602 @@
+WiiU-PORT-LAB: BT4 Wii U: the modern character selects (duel, training, teams): the game hands over what they show (PortSelState) instead of drawing its movies; BT4_SKIP_BOOT and BT4_SELECT_TEST to test them
+
+--- a/src/menu/menu_a.c
++++ b/src/menu/menu_a.c
+@@ -90,6 +90,7 @@
+ #include "../../port/src/gs/game_profile.h"
+ #include "../../port/src/gs/online_language.h"
+ #include "../../port/src/gs/menu_modern.h"
++#include "battle/bt4_balance.h"
+ #include "sys/color_fade.h"
+ extern s32 Dialog_PortShown(void); /* src/sys/dialog.c */
+ 
+@@ -120,6 +121,28 @@
+     return 1;
+ }
+ 
++/* The words a character select shows beside its fighter (s->chara, s->costume), from its text files. */
++void PortSel_Words(PortSelSide *s, void *names, void *forms, void *costumes, s32 labelChara) {
++    extern s32 ChrTbl_WrapCostume(s32 chara, s32 *costume);
++    s32 costume = s->costume;
++
++    if (s->chara < 0) {
++        return;
++    }
++    Port_TextLineUtf8(names, s->chara, s->name, sizeof(s->name));
++    Port_TextLineUtf8(forms, s->chara, s->formName, sizeof(s->formName));
++    if (s->chara >= PORT_SEL_RANDOM && s->chara <= PORT_SEL_EMPTY) {
++        return;
++    }
++    s->costumes = ChrTbl_WrapCostume(s->chara, &costume); /* (a copy: the game's own choice stays) */
++    s->costume = costume;
++    if (s->chara == BT4_GINYU && costume == BT4_GINYU_TAGOMA_OUTFIT) { /* (as Bt4Costume_AttachCaption) */
++        strcpy(s->costumeName, "Tagoma");
++    } else {
++        Port_TextLineUtf8((u8 *)costumes + ((u32 *)costumes)[1 + labelChara], costume, s->costumeName, sizeof(s->costumeName));
++    }
++}
++
+ #include "menu/port_screen.h"
+ #include "menu/tbo_art.h"
+ extern void Flash_ClipSetCustomDraw(MFlash *,MFlashRef *,void *,void *);
+--- a/src/menu/menu_c_e.c
++++ b/src/menu/menu_c_e.c
+@@ -9,6 +9,8 @@
+ extern s32 ChrGrid_Random(const void *, s32, s32, s32 (*)(s32, s32), s32 *);
+ #include "plat_songs.h"   /* the manifest of added songs (the music select) */
+ #include "bt4_goku_costumes.h"
++#include "sys/color_fade.h"
++#include "../../port/src/gs/menu_modern.h"
+ #include <stdio.h>
+ #include <stdlib.h>
+ /* include/battle/view_a.h holds these, but pulling it in clashes with menu_d.h (MsgWin_Init); the values are
+@@ -238,9 +240,16 @@
+         }
+         break;
+     case CHARSEL_LOAD_UNPACK:
++#ifdef PORT
++        PortSel_Lock();
++#endif
+         Sprite_Unpack(gCharSel->faceFile[gCharSel->faceSide], gCharSel->faceRes[gCharSel->faceSide], NULL);
+         res = gCharSel->faceRes[gCharSel->faceSide];
+         Res_RelocateOffsets(&res, res, res);
++#ifdef PORT
++        PortSel_FaceChanged(gCharSel->faceSide);
++        PortSel_Unlock();
++#endif
+         if (gCharSel->faceSide == 0) {
+             gCharSel->tex[23] = MTEX(res, 0);
+         } else {
+@@ -807,13 +816,78 @@
+         TextBox_Init(&gCharSel->costumeBox[i], (u8 *)gCharSel->costumeText + ((u32 *)gCharSel->costumeText)[1], 7);
+         TextBox_SetUnk80(&gCharSel->costumeBox[i], 1);
+     }
++#ifdef PORT
++    PortSel_Open(gCharSel->chipPack, gCharSel->faceRes[0], gCharSel->faceRes[1]);
++#endif
++}
++
++#ifdef PORT
++/* The modern character select (setting "modern_menu", drawn by ports/bt4/wiiu/select_modern.inc): what the screen
++   shows, handed to the renderer. Only drawing: the movies still step, the pads and the choices are the game's. Returns
++   1 when it stands in for the screen's own movies: not for the stage and the music, which stay the game's. */
++static s32 CharSel_PortModern(void) {
++    static const u8 kStep[] = { PSEL_GRID, PSEL_FORM, PSEL_ITEMSET, PSEL_ITEMS, PSEL_ITEMINFO, PSEL_COSTUME, PSEL_CUSTOM,
++                                PSEL_DONE };
++    static PortSelState st;
++    s32 i, k;
++
++    if (!PortMenuModern_On()) {
++        return 0;
++    }
++    memset(&st, 0, sizeof(st));
++    st.on = 1;
++    st.stage = (gCharSel->flags & CHARSEL_STAGE_PHASE) != 0;
++    st.training = gProgress->mode == 0x2D;
++    st.twoPads = gCharSel->players == 1;
++    st.english = Port_GameProfileEnglish();
++    st.fade = gColorFade.a;
++    PortSel_Cells(&st, (const int *)gCharSel->cells[0], gCharSel->masterCount[0]);
++    for (i = 0; i < CHARSEL_SIDES; i++) {
++        CharSelSide *side = gCharSel->side[i];
++        PortSelSide *o = &st.side[i];
++        s32 custom = side->flags & CHARSEL_SIDE_CUSTOM;
++        MChrCell *cell = custom ? &gCharSel->custom[i][side->customCol + side->customRow * MCHR_COLS]
++                                : &gCharSel->cells[i][side->col + side->row * MCHR_COLS];
++
++        o->step = kStep[side->state & 7];
++        o->input = (st.twoPads || gCharSel->turn == i) && (gCharSel->flags & CHARSEL_STARTED) != 0;
++        o->kind = gCharSel->players == 1 ? i : gCharSel->players == 0 && i == 0 ? 0 : 2;
++        o->chara = side->chara;
++        o->face = (side->flags & CHARSEL_SIDE_FACE_READY) != 0;
++        o->col = side->col;
++        o->row = side->row;
++        o->form = side->form;
++        o->forms = side->flags & CHARSEL_SIDE_FORMS ? cell->formCount : 0;
++        for (k = 0; k < MCHR_COLS; k++) {
++            o->formId[k] = k < o->forms ? cell->form[k] : -1;
++        }
++        o->customCol = side->customCol;
++        o->customRow = side->customRow;
++        o->customs = gCharSel->customCount[i];
++        for (k = 0; k < MCHR_CUSTOM_MAX; k++) {
++            o->customId[k] = gCharSel->custom[i][k].id;
++        }
++        o->set = side->customPlate;
++        o->sets = gCharSel->customRows[i];
++        o->costume = side->colorPlate;
++        o->costumes = gCharSel->colorCount[i];
++        PortSel_Words(o, gCharSel->nameText, gCharSel->formText, gCharSel->costumeText,
++                      Bt4_GokuOutfitLabelChara(side->chara));
++        if (o->step == PSEL_ITEMS || o->step == PSEL_ITEMINFO) {
++            ItemPanel_PortRead(i, o);
++        }
++    }
++    PortSel_Publish(&st);
++    return !st.stage;
+ }
++#endif
+ 
+ /* Frees the screen: the windows, the movies, the picture buffers and the work area. */
+ void CharSel_Term(void) {
+     s32 i;
+ 
+ #ifdef PORT
++    PortSel_Close(); /* (the renderer lets go of the chips and the portraits) */
+     gUiNameIdx = -1; /* drop the port's name overlays */
+     gUiSongIdx = -1;
+ #endif
+@@ -913,6 +987,13 @@
+     }
+ #ifdef PORT
+     Port_MenuPage(3); /* (also when the first picture was left out above) */
++    if (CharSel_PortModern()) {
++        for (i = 0; i < CHARSEL_SIDES; i++) { /* (the fade below: over, should the interface be switched now) */
++            gCharSel->faceAlpha[i] = gCharSel->side[i]->flags & CHARSEL_SIDE_FACE_READY ? 1.0f : 0.0f;
++        }
++        Port_MenuPage(0);
++        return;
++    }
+ #endif
+ 
+     f = &gCharSel->flash[0];
+--- a/src/menu/menu_e_b.c
++++ b/src/menu/menu_e_b.c
+@@ -14,6 +14,8 @@
+ extern s32 ChrGrid_Random(const void *, s32, s32, s32 (*)(s32, s32), s32 *);
+ #include "plat_songs.h"   /* the songs added from outside the disc (the music select) */
+ #include "bt4_goku_costumes.h"
++#include "sys/color_fade.h"
++#include "../../port/src/gs/menu_modern.h"
+ /* The port's song-name overlay (port/src/gs/ui.cpp / gs_draw.c), as the duel's select uses it (menu_c_e.c). */
+ extern volatile int gUiSongX, gUiSongY, gUiSongW, gUiSongH;
+ extern volatile int gUiSongIdx, gUiSongReady, gUiSongLit;
+@@ -345,9 +347,16 @@
+         }
+         break;
+     case TEAMSEL_LOAD_UNPACK:
++#ifdef PORT
++        PortSel_Lock();
++#endif
+         Sprite_Unpack(gTeamSel->faceFile[gTeamSel->faceSide], gTeamSel->faceRes[gTeamSel->faceSide], NULL);
+         res = gTeamSel->faceRes[gTeamSel->faceSide];
+         Res_RelocateOffsets(&res, res, res);
++#ifdef PORT
++        PortSel_FaceChanged(gTeamSel->faceSide);
++        PortSel_Unlock();
++#endif
+         if (gTeamSel->faceSide == 0) {
+             gTeamSel->tex[23] = MTEX(res, 0);
+         } else {
+@@ -945,13 +954,92 @@
+         TextBox_Init(&gTeamSel->costumeBox[i], (u8 *)gTeamSel->costumeText + ((u32 *)gTeamSel->costumeText)[1], 7);
+         TextBox_SetUnk80(&gTeamSel->costumeBox[i], 1);
+     }
++#ifdef PORT
++    PortSel_Open(gTeamSel->chipPack, gTeamSel->faceRes[0], gTeamSel->faceRes[1]);
++#endif
+ }
+ 
++#ifdef PORT
++/* The modern team select: as CharSel_PortModern (menu_c_e.c), with the teams. Tag Team's draft over this screen keeps
++   the game's movies. */
++static s32 TeamSel_PortModern(void) {
++    static const u8 kStep[] = { PSEL_GRID, PSEL_FORM, PSEL_ITEMSET, PSEL_ITEMS, PSEL_ITEMINFO, PSEL_COSTUME, PSEL_TEAM,
++                                PSEL_CUSTOM, PSEL_DONE };
++    static PortSelState st;
++    s32 i, k;
++
++    if (!PortMenuModern_On() || sTagSelectActive) {
++        return 0;
++    }
++    memset(&st, 0, sizeof(st));
++    st.on = st.team = 1;
++    st.stage = (gTeamSel->flags & TEAMSEL_STAGE) != 0;
++    st.dpMax = gTeamSel->battleType == 2 ? gTeamSel->dpMax : 0;
++    st.twoPads = gTeamSel->players == TEAMSEL_PLAYERS_TWO;
++    st.english = Port_GameProfileEnglish();
++    st.fade = gColorFade.a;
++    PortSel_Cells(&st, (const int *)gTeamSel->cells[0], gTeamSel->masterCount[0]);
++    for (k = 0; k < st.cells && st.dpMax; k++) {
++        st.dp[k] = TeamSel_IsRealChara(st.cell[k]) ? ChrTbl_GetCost(st.cell[k]) : 0;
++    }
++    for (i = 0; i < TEAMSEL_SIDES; i++) {
++        TeamSelSide *side = gTeamSel->side[i];
++        TsMember *m = &side->member[side->cur < TS_MEMBER_MAX ? side->cur : 0];
++        PortSelSide *o = &st.side[i];
++        TsCell *cell = side->flags & TEAMSEL_SIDE_CUSTOM ? &gTeamSel->custom[i][m->customCol + m->customRow * TS_COLS]
++                                                         : &gTeamSel->cells[i][m->col + m->row * TS_COLS];
++
++        o->step = side->state >= 0 && side->state <= TEAMSEL_ST_DONE ? kStep[side->state] : PSEL_DONE;
++        o->input = (st.twoPads || gTeamSel->base == i) && (gTeamSel->flags & TEAMSEL_STARTED) != 0;
++        o->kind = gTeamSel->players == TEAMSEL_PLAYERS_TWO ? i : gTeamSel->players == TEAMSEL_PLAYERS_VS_CPU && i == 0 ? 0 : 2;
++        o->chara = side->chara;
++        o->face = (side->flags & (TEAMSEL_SIDE_NO_FACE | TEAMSEL_SIDE_FACE_READY)) == TEAMSEL_SIDE_FACE_READY;
++        o->col = m->col;
++        o->row = m->row;
++        o->form = m->form;
++        o->forms = side->flags & TEAMSEL_SIDE_FORM ? cell->formCount : 0;
++        for (k = 0; k < TS_COLS; k++) {
++            o->formId[k] = k < o->forms ? cell->form[k] : -1;
++        }
++        o->customCol = m->customCol;
++        o->customRow = m->customRow;
++        o->customs = gTeamSel->customCount[i];
++        for (k = 0; k < TS_CUSTOM_MAX; k++) {
++            o->customId[k] = gTeamSel->custom[i][k].id;
++        }
++        o->set = m->plate;
++        o->sets = gTeamSel->plateCount[i];
++        o->costume = m->color;
++        o->costumes = gTeamSel->colorCount[i];
++        o->members = side->memberCount;
++        o->cur = side->cur;
++        o->cost = side->cost;
++        for (k = 0; k < TS_MEMBER_MAX; k++) {
++            o->memberId[k] = k < side->memberCount ? side->member[k].chara : -1;
++        }
++        for (k = 0; k < st.cells; k++) {
++            if (TeamSel_IsRealChara(st.cell[k]) && 
++                (!TeamSel_IsCharaFree(i, st.cell[k]) || (st.dpMax && side->cost + st.dp[k] > st.dpMax))) {
++                o->dim[k >> 5] |= 1u << (k & 31);
++            }
++        }
++        PortSel_Words(o, gTeamSel->nameText, gTeamSel->formText, gTeamSel->costumeText,
++                      Bt4_GokuOutfitLabelChara(side->chara));
++        if (o->step == PSEL_ITEMS || o->step == PSEL_ITEMINFO) {
++            ItemPanel_PortRead(i, o);
++        }
++    }
++    PortSel_Publish(&st);
++    return !st.stage;
++}
++#endif
++
+ /* Frees the screen: the windows, the movies, the picture buffers and the work area. */
+ void TeamSel_Term(void) {
+     s32 i;
+ 
+ #ifdef PORT
++    PortSel_Close(); /* (the renderer lets go of the chips and the portraits) */
+     gUiSongIdx = -1; /* drop the port's song-name and stage-name overlays */
+     gUiNameIdx = -1;
+ #endif
+@@ -1048,6 +1136,16 @@
+         Sprite_DrawPicture(gTeamSel->bg[i], 0, 0, gTeamSel->bgAlpha[i]);
+ #endif
+     }
++#ifdef PORT
++    if (TeamSel_PortModern()) {
++        for (i = 0; i < TEAMSEL_SIDES; i++) { /* (as CharSel_Draw) */
++            gTeamSel->faceAlpha[i] = 
++                (gTeamSel->side[i]->flags & (TEAMSEL_SIDE_NO_FACE | TEAMSEL_SIDE_FACE_READY)) == TEAMSEL_SIDE_FACE_READY ? 1.0f : 0.0f;
++        }
++        Port_MenuPage(0);
++        return;
++    }
++#endif
+     flash = &gTeamSel->flash[0];
+     for (i = 0; i < TEAMSEL_SIDES; i++) {
+         Flash_FindLabel(flash, NULL, i ? "mc_face_mask_r" : "mc_face_mask_l", &ref);
+--- a/src/menu/menu_g.c
++++ b/src/menu/menu_g.c
+@@ -4,6 +4,10 @@
+ #include "sys/save.h"
+ #include "sys/common.h"
+ 
++#ifdef PORT
++#include "../../port/src/gs/menu_modern.h"
++#endif
++
+ ItemPanel *gItemPanel[2] = {NULL, NULL}; /* 0x3B38E0, one per side */
+ 
+ /*
+@@ -210,6 +214,29 @@
+     Font_FlushAll();
+ }
+ 
++#ifdef PORT
++/* What the panel shows, for the modern select (port/src/gs/menu_modern.h). */
++void ItemPanel_PortRead(s32 side, PortSelSide *out) {
++    ItemPanel *p = gItemPanel[side];
++    s32 i;
++
++    out->itemCur = p->cursor;
++    out->itemUsed = p->used;
++    out->itemLimit = p->limit;
++    out->itemSlots = p->count;
++    for (i = 0; i < ITEMPANEL_ROWS; i++) {
++        s32 id = p->item.id[i];
++        if (id != 0) {
++            Port_TextLineUtf8(p->text[2], id - 1, out->item[i], sizeof(out->item[i]));
++            out->itemCost[i] = p->items[id - 1].slots;
++        }
++    }
++    if (p->item.id[p->cursor] != 0) {
++        ItemHelp_PortDesc(p->item.id[p->cursor] - 1, out->itemDesc, sizeof(out->itemDesc));
++    }
++}
++#endif
++
+ /* Steps the movie; lights the cursor plates on the first frame; ends the closing animation. */
+ void ItemPanel_Update(s32 side) {
+     ItemPanel *p = gItemPanel[side];
+--- a/src/menu/menu_v_c.c
++++ b/src/menu/menu_v_c.c
+@@ -117,6 +117,14 @@
+ #endif
+ }
+ 
++#ifdef PORT
++/* The item's description, for the modern select (port/src/gs/menu_modern.h). */
++void ItemHelp_PortDesc(s32 item, char *out, s32 cap) {
++    extern void Port_TextLineUtf8(void *text, s32 line, char *out, s32 cap);
++    Port_TextLineUtf8(gItemHelp->descText, item, out, cap);
++}
++#endif
++
+ /* Plays the page's opening animation. */
+ void ItemHelp_Open(void) {
+     Flash_GotoLabel(&gItemHelp->flash[0], "fl_details_in", 1);
+--- a/src/menu/menu_i_c.c
++++ b/src/menu/menu_i_c.c
+@@ -1,8 +1,10 @@
+ #include "common.h"
+ #include "menu/menu_i.h"
++#include "menu/menu_e.h" /* TsProgress */
+ #include "sys/pad.h"
+ #ifdef PORT
+ #include "menu/port_screen.h"
++#include <stdlib.h>
+ #endif
+ 
+ Logo *gLogo = NULL; /* 0x3B590C */
+@@ -177,6 +179,35 @@
+ #define FIRSTRUN_SHOW(name) 1
+ #endif
+ 
++#ifdef PORT
++/* WiiU-PORT-LAB: BT4_SKIP_BOOT=1 (testing only, with BT3_MENU_MODE): nothing of the first-run sequence is shown, not the
++   language, not the memory card, not the logos, not the movie: the first menu comes as soon as its data is in. No save is
++   loaded, so none is written either (MPROG_NO_SAVE). =2: everything unlocked, in memory only.
++   BT4_SELECT_TEST=<abc> with it: how the selects of modes 39 and 40 are entered, as the versus menu would: a who plays
++   (0 against the CPU, 1 two pads, 2 CPU against CPU), b the battle (0 single, 1 teams, 2 with a limit of points), c the
++   limit (0..2). */
++static s32 FirstRun_PortSkip(void) {
++    extern void Save_UnlockAll(struct SaveData *save);
++    const char *e = getenv("BT4_SKIP_BOOT"), *select = getenv("BT4_SELECT_TEST");
++    s32 how = e != NULL && !Port_NetFixedStart() ? atoi(e) : 0;
++
++    if (how == 0) {
++        return 0;
++    }
++    gProgress->flags |= MPROG_NO_SAVE;
++    if (how == 2) {
++        Save_UnlockAll(gSaveData);
++    }
++    if (select != NULL && strlen(select) == 3) {
++        TsProgress *versus = (TsProgress *)gProgress;
++        versus->players = select[0] - '0';
++        versus->battleType = select[1] - '0';
++        versus->dpLevel = select[2] - '0';
++    }
++    return 1;
++}
++#endif
++
+ /* The first-run sequence. Returns 1. */
+ s32 FirstRun_Main(void) {
+     u32 *res;
+@@ -184,6 +215,13 @@
+     File_LoadPartitionNw(2);
+     FirstRun_WaitPad(0, 0);
+     PadWatch_SetEnabled(0);
++#ifdef PORT
++    if (FirstRun_PortSkip()) {
++        FirstRun_WaitPartition(2);
++        PadWatch_SetEnabled(1);
++        return 1;
++    }
++#endif
+     if (gMenuArc0 == NULL) {
+         gMenuArc0 = File_LoadSync(gProgress->baseFile + 0x19, NULL, 0);
+     }
+--- a/port/src/gs/menu_modern.c
++++ b/port/src/gs/menu_modern.c
+@@ -4,6 +4,7 @@
+ #include <stdlib.h>
+ #include <string.h>
+ #include <stdio.h>
++#include <pthread.h>
+ 
+ #include "menu_modern.h"
+ 
+@@ -112,16 +113,79 @@
+ int PortMenuModern_Read(PortMenuState *out) {
+     int tries;
+     for (tries = 0; tries < 64; tries++) {
+-        unsigned a = __atomic_load_n(&sSeq, __ATOMIC_ACQUIRE), b;
++        unsigned a = __atomic_load_n(&sSeq, __ATOMIC_ACQUIRE);
+         if (a & 1) {
+             continue;
+         }
+         memcpy(out, &sState, sizeof(*out));
+         __atomic_thread_fence(__ATOMIC_ACQUIRE);
+-        b = __atomic_load_n(&sSeq, __ATOMIC_ACQUIRE);
+-        if (a == b) {
++        if (a == __atomic_load_n(&sSeq, __ATOMIC_ACQUIRE)) {
+             return out->screen != 0;
+         }
+     }
+     return 0;
+ }
++
++/* ---- the character selects (menu_modern.h) */
++static PortSelState sSel;
++static pthread_mutex_t sSelStateLock = PTHREAD_MUTEX_INITIALIZER; /* sSel, for as long as a copy takes: a count as sSeq
++   missed now and then with a state this large, and a miss would show */
++static pthread_mutex_t sSelLock = PTHREAD_MUTEX_INITIALIZER; /* the four below, and what they point to */
++static const void *sSelChips, *sSelFace[2];
++static unsigned sSelFaceSeq[2];
++
++void PortSel_Lock(void) { pthread_mutex_lock(&sSelLock); }
++void PortSel_Unlock(void) { pthread_mutex_unlock(&sSelLock); }
++const void *PortSel_Chips(void) { return sSelChips; }
++
++const void *PortSel_FaceFile(int side, unsigned *seq) {
++    *seq = sSelFaceSeq[side];
++    return sSelFace[side];
++}
++
++void PortSel_FaceChanged(int side) {
++    sSelFaceSeq[side]++;
++}
++
++void PortSel_Open(const void *chips, const void *face0, const void *face1) {
++    PortSel_Lock();
++    sSelChips = chips;
++    sSelFace[0] = face0;
++    sSelFace[1] = face1;
++    sSelFaceSeq[0]++;
++    sSelFaceSeq[1]++;
++    PortSel_Unlock();
++}
++
++void PortSel_Close(void) {
++    PortSelState s;
++    PortSel_Lock();
++    sSelChips = sSelFace[0] = sSelFace[1] = NULL;
++    PortSel_Unlock();
++    memset(&s, 0, sizeof(s));
++    PortSel_Publish(&s);
++}
++
++void PortSel_Publish(PortSelState *s) {
++    static unsigned tick;
++    s->tick = ++tick;
++    pthread_mutex_lock(&sSelStateLock);
++    memcpy(&sSel, s, sizeof(*s));
++    pthread_mutex_unlock(&sSelStateLock);
++}
++
++int PortSel_Read(PortSelState *out) {
++    pthread_mutex_lock(&sSelStateLock);
++    memcpy(out, &sSel, sizeof(*out));
++    pthread_mutex_unlock(&sSelStateLock);
++    return out->on;
++}
++
++void PortSel_Cells(PortSelState *s, const int *cells, int count) {
++    int i;
++    s->cells = count < PORT_SEL_CELLS ? count : PORT_SEL_CELLS;
++    for (i = 0; i < s->cells; i++) {
++        s->cell[i] = (short)cells[i * 9];
++        s->forms[i] = (unsigned char)cells[i * 9 + 1];
++    }
++}
+--- a/port/src/gs/menu_modern.h
++++ b/port/src/gs/menu_modern.h
+@@ -53,6 +53,83 @@
+ /* src/battle/view_a_b.c: line `line` of one of the game's text files as UTF-8 ("" when there is none) */
+ void Port_TextLineUtf8(void *text, int line, char *out, int cap);
+ 
++/* ---- The character selects (screens of modes 39, 40 and 45: src/menu/menu_c_e.c CharSel, menu_e_b.c TeamSel), drawn by
++   ports/bt4/wiiu/select_modern.inc. The game publishes what it shows each frame; the renderer reads the chips and the
++   portraits from the game's own unpacked files, which the game changes and frees: only between PortSel_Lock and
++   PortSel_Unlock, and only while PortSel_Pictures gives them. */
++#define PORT_SEL_COLS 7
++#define PORT_SEL_CELLS 168      /* the grid's most: 24 rows */
++#define PORT_SEL_CUSTOMS 14
++#define PORT_SEL_TEAM 5
++#define PORT_SEL_ITEMS 8
++#define PORT_SEL_RANDOM 0xA1    /* marker cells (menu_d.h MCHR_, menu_e.h TS_) */
++#define PORT_SEL_LOCKED 0xA2
++#define PORT_SEL_CUSTOM 0xA3
++#define PORT_SEL_EMPTY 0xA4
++
++/* what a side is choosing */
++enum { PSEL_GRID, PSEL_FORM, PSEL_ITEMSET, PSEL_ITEMS, PSEL_ITEMINFO, PSEL_COSTUME, PSEL_CUSTOM, PSEL_TEAM, PSEL_DONE };
++
++typedef struct PortSelSide {
++    int input;                  /* a pad is choosing for this side now */
++    int kind;                   /* who plays it: 0 player 1, 1 player 2, 2 the CPU */
++    int step;                   /* PSEL_ */
++    int chara;                  /* the fighter shown, -1 none */
++    int face;                   /* its portrait is loaded */
++    int col, row;               /* the cursor in the grid */
++    int form, forms;            /* the cursor in the fighter's forms, and how many */
++    int customCol, customRow, customs;
++    int set, sets;              /* the item set under the cursor (0 none), and how many can be chosen */
++    int costume, costumes;
++    short formId[PORT_SEL_COLS];
++    short customId[PORT_SEL_CUSTOMS];
++    char name[64], formName[64], costumeName[64]; /* UTF-8 */
++    /* the item panel */
++    int itemCur, itemUsed, itemLimit, itemSlots;
++    int itemCost[PORT_SEL_ITEMS];
++    char item[PORT_SEL_ITEMS][48]; /* "" an empty slot */
++    char itemDesc[320];         /* about the item under the cursor */
++    /* the team select */
++    int members, cur, cost;     /* cur: the member's place, PORT_SEL_TEAM on "team complete" */
++    int memberId[PORT_SEL_TEAM];
++    unsigned dim[(PORT_SEL_CELLS + 31) / 32]; /* cells that cannot join the team */
++} PortSelSide;
++
++typedef struct PortSelState {
++    int on;                     /* a character select is up */
++    int stage;                  /* it went on to the stage and the music: the game's own screen shows */
++    int team;                   /* the team select */
++    int training;               /* the select of the training mode */
++    int dpMax;                  /* a battle with a limit of points, or 0 */
++    int twoPads;                /* each side has its pad */
++    int english, fade;          /* as in PortMenuState */
++    unsigned tick;
++    int cells;
++    short cell[PORT_SEL_CELLS];          /* the fighter of each cell, or a marker */
++    unsigned char forms[PORT_SEL_CELLS]; /* how many forms it has (0, 1: only itself) */
++    unsigned char dp[PORT_SEL_CELLS];    /* its points, with dpMax */
++    PortSelSide side[2];
++} PortSelState;
++
++void PortSel_Publish(PortSelState *s);              /* the game, each frame; gives it its tick */
++int PortSel_Read(PortSelState *out);                /* the renderer: 1 if a select is up */
++void PortSel_Cells(PortSelState *s, const int *cells, int count); /* the game's grid: 9 words a cell (id, forms, 7 ids) */
++void PortSel_Lock(void);
++void PortSel_Unlock(void);
++/* the game, once its files are in: the pack of the chips (section id + 1), the two portraits' buffers */
++void PortSel_Open(const void *chips, const void *face0, const void *face1);
++void PortSel_FaceChanged(int side);                 /* the game, locked: another portrait is in the side's buffer */
++void PortSel_Close(void);                           /* the game, before it frees the files */
++const void *PortSel_Chips(void);                    /* the renderer, locked: NULL when there is none */
++const void *PortSel_FaceFile(int side, unsigned *seq); /* the same; *seq changes with the portrait */
++
++#ifdef MENU_MENU_A_H
++void ItemPanel_PortRead(s32 side, PortSelSide *out); /* src/menu/menu_g.c */
++void ItemHelp_PortDesc(s32 item, char *out, s32 cap); /* src/menu/menu_v_c.c */
++/* src/menu/menu_a.c: the words and the costume of the fighter a select shows (its three text files) */
++void PortSel_Words(PortSelSide *s, void *names, void *forms, void *costumes, s32 labelChara);
++#endif
++
+ #ifdef MENU_MENU_A_H
+ /* src/menu/menu_a.c: a mode's menu whose rows are the movie's "mc_menu_plate_N" (hidden with their arrows and, with
+    rootShapes, the window bodies); publishes `st` unless a dialog is up or `on` is 0. 1 when published. */
