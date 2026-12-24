@@ -1,0 +1,83 @@
+WiiU-PORT-LAB: The buttons in the game's own lines and HUD keep their place and shape on a wide screen
+They were left out of the narrowing of 2D pieces, as the port's own wide screens are: beside their line, and a third too wide.
+
+--- a/include/menu/tbo_art.h
++++ b/include/menu/tbo_art.h
+@@ -82,6 +82,10 @@
+ #define TBO_TEX0(picture) (1ULL | (1ULL << 14) | ((unsigned long long)TBO_PSM << 20) | (10ULL << 26) | \
+                           (10ULL << 30) | (1ULL << 34) | ((unsigned long long)(picture) << 37))
+ 
++/* WiiU-PORT-LAB: a picture that stands in a line or a HUD part of the game's own (its CSM bit, unused by these): placed on a wide
++   screen as the pieces about it, not as the port's own wide screens (port/src/gs/gs_draw.c) */
++#define TBO_IN_GAME (1ULL << 55)
++
+ /* The lines of letters (port/src/gs/tbo_text.c) are drawn the same way: numbers TBO_TEXT_BASE and on, one per line
+    the screens write, the picture made from a TrueType font of the font list. */
+ #define TBO_TEXT_BASE 0x100
+--- a/src/battle/col_c_b.c
++++ b/src/battle/col_c_b.c
+@@ -74,12 +74,12 @@
+ 
+     if (PortInput_WiiUGlyphs()) { /* WiiU-PORT-LAB: those an Xbox pad's sheet has no picture for: Select, Start, "hold", "press" */
+         switch (texture) {
+-            case 8: return TBO_TEX0(TBO_BTN_WIIU_MINUS);
+-            case 9: return TBO_TEX0(TBO_BTN_XBOX_MENU);
+-            case 24: return TBO_TEX0(TBO_BTN_WIIU_Y_HOLD);
+-            case 25: return TBO_TEX0(TBO_BTN_WIIU_X_HOLD);
+-            case 26: return TBO_TEX0(TBO_BTN_WIIU_LS_PRESS);
+-            case 27: return TBO_TEX0(TBO_BTN_WIIU_RS_PRESS);
++            case 8: return TBO_IN_GAME | TBO_TEX0(TBO_BTN_WIIU_MINUS);
++            case 9: return TBO_IN_GAME | TBO_TEX0(TBO_BTN_XBOX_MENU);
++            case 24: return TBO_IN_GAME | TBO_TEX0(TBO_BTN_WIIU_Y_HOLD);
++            case 25: return TBO_IN_GAME | TBO_TEX0(TBO_BTN_WIIU_X_HOLD);
++            case 26: return TBO_IN_GAME | TBO_TEX0(TBO_BTN_WIIU_LS_PRESS);
++            case 27: return TBO_IN_GAME | TBO_TEX0(TBO_BTN_WIIU_RS_PRESS);
+         }
+     }
+     switch (texture) {
+@@ -97,7 +97,7 @@
+     }
+     if (!PortInput_XboxGlyphs(0))
+         return 0;
+-    return TBO_TEX0(picture);
++    return TBO_IN_GAME | TBO_TEX0(picture);
+ }
+ 
+ /* WiiU-PORT-LAB: where a Wii U button goes in the place of a cell of the sheet: y0..y1 is the cell's height, width the
+--- a/port/src/gs/gs_draw.c
++++ b/port/src/gs/gs_draw.c
+@@ -3316,6 +3316,7 @@
+     }
+     int battleText = !d.tex_is_target && sLast != NULL && sLast->tex == d.tex && sLast->battleText;
+     int tbo = (prim >> 4) & 1 && ((t0 >> 20) & 0x3F) == TBO_PSM; /* a Tenkaichi Budokai Online picture */
++    int tboPage = tbo && (t0 & TBO_IN_GAME) == 0; /* WiiU-PORT-LAB: one of the port's own wide screens */
+     if (type == 6 || fst) {
+         d.sampler &= 7; /* 2D art: never the smaller copies of a replacement */
+     }
+@@ -3536,7 +3537,7 @@
+        whole frame in strips. Each strip is narrower than the screen, so the rule below took it for a piece of 2D
+        art and the old shot was drawn at three quarters of the width over the new one: seen by the user.) */
+     if (gPortMenuMode && Port_MenusWide() && Port_IsWide() && (gsAnchor == 21 || gsAnchor == 22) &&
+-        !sWholeFrame && !d.tex_is_target && !tbo && gsTargets[d.target].fbp == (uint32_t)gGsMainFbp &&
++        !sWholeFrame && !d.tex_is_target && !tboPage && gsTargets[d.target].fbp == (uint32_t)gGsMainFbp &&
+         gsVertCount - d.first <= 6 && gsVertCount + 768 < MAX_VERTS) {
+         Vtx source[6];
+         unsigned count = gsVertCount - d.first;
+@@ -3547,7 +3548,7 @@
+     /* Scenery uses uniform cover, while menu artwork and HUD pieces keep
+        their proportions and the parent clip's left/right/centre anchor. */
+     if (gPortMenuMode && Port_MenusWide() && Port_IsWide() && gsAnchor == 10 &&
+-        !sWholeFrame && !d.tex_is_target && d.mode[0] && !tbo &&
++        !sWholeFrame && !d.tex_is_target && d.mode[0] && !tboPage &&
+         gsTargets[d.target].fbp == (uint32_t)gGsMainFbp) {
+         uint32_t k;
+         for (k = d.first; k < gsVertCount; k++) {
+@@ -3557,7 +3558,7 @@
+     int hudPanel = presentation_hud() && gsAnchor >= 1 && gsAnchor <= 6;
+     if (gsAnchor != 20 && Port_IsWide() && (!gPortMenuMode || ((gsAnchor == 9 || (gsAnchor >= 11 && gsAnchor <= 19) || gsAnchor == 23) && Port_MenusWide()) || (gsAnchor == 7 && Port_PageAspectMilli() > 1340) ||
+                           (battleText && Port_PageAspectMilli() > 1340)) &&
+-        !sWholeFrame && (!d.tex_is_target || hudPanel) && !tbo && (hudPanel || type == 6 || fst || battleText || gsAnchor == 8 || (gPortMenuMode && gsAnchor >= 9)) &&
++        !sWholeFrame && (!d.tex_is_target || hudPanel) && !tboPage && (hudPanel || type == 6 || fst || battleText || gsAnchor == 8 || (gPortMenuMode && gsAnchor >= 9)) &&
+         gsTargets[d.target].fbp == (uint32_t)gGsMainFbp) {
+         /* HUD quads keep their layout even when their sheet comes from a render target
+            or an animated mask spans most of the page. World effects keep their own rules. */

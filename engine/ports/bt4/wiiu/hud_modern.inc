@@ -466,7 +466,7 @@ typedef struct MArt {
 static MArt sMArt[4];
 
 /* the texture of the portrait at path, decoded and uploaded the first time (0: none) */
-static GsTex m_art(const char *path)
+static GsTex m_art_get(const char *path)
 {
     MArt *slot = NULL;
     uint8_t *px;
@@ -532,6 +532,25 @@ static GsTex m_art(const char *path)
     }
     free(px);
     return slot->ok ? slot->tex : 0;
+}
+
+/* (on core 0 a portrait not made yet is the render thread's to make: BT4_FE_CORE0, gs_gx2.c) */
+static GsTex m_art(const char *path)
+{
+    int i, have = 0;
+    for (i = 0; path != NULL && i < 4; i++) {
+        have |= sMArt[i].path[0] != '\0' && strcmp(sMArt[i].path, path) == 0;
+    }
+    if (sFeOnCore0 && path != NULL && path[0] != '\0' && !have) {
+        pthread_mutex_lock(&sFeLock);
+        sFeArt = path;
+        pthread_cond_broadcast(&sFeCond);
+        while (sFeArt != NULL) {
+            pthread_cond_wait(&sFeCond, &sFeLock);
+        }
+        pthread_mutex_unlock(&sFeLock);
+    }
+    return m_art_get(path);
 }
 
 /* mods_ui.cpp portrait_face: the portrait pw units wide (1 x 2), its face point at (x, y), seen through the window
@@ -916,21 +935,6 @@ static void m_timer(const FpState *st, float now)
     hud_line(dxp, t1, ax, t0, 1.4f * sMy, lc);
     hud_line((cx - w / 2 + sl + 6) * sMx, (top + h + 5) * sMy, (cx + w / 2 - sl - 6) * sMx, (top + h + 5) * sMy, 2.5f * sMy,
              rgba(150, 235, 255, 0.9f));
-    if (st->timerClock && st->timer < 0) { /* no limit: a lemniscate, leaning as the numbers do */
-        static float pts[64 * 2];
-        int i, pass;
-        float r = 34;
-        for (i = 0; i < 64; i++) {
-            float a = 6.2831853f * (float)i / 64.0f, s = m_sin(a), c = m_cos(a), dd = 1 + s * s;
-            float x = r * c / dd, y = r * s * c / dd * 1.25f;
-            pts[i * 2] = (cx + x - 0.16f * y) * sMx;
-            pts[i * 2 + 1] = (top + h * 0.5f + y) * sMy;
-        }
-        for (pass = 0; pass < 2; pass++) {
-            hud_outline(pts, 64, 1, (pass ? 5.0f : 12.0f) * sMy, pass ? rgba(225, 245, 255, 1) : rgba(4, 10, 28, 0.95f));
-        }
-        return;
-    }
     t = st->timer > 999 ? 999 : st->timer < 0 ? 0 : st->timer;
     m_itoa(t, buf);
     if (st->timerClock && t < 10) {
@@ -1025,7 +1029,7 @@ static void modern_append(int target)
         }
     }
     sRight = 0;
-    if (st.timerSet) {
+    if (st.timerSet && !(st.timerClock && st.timer < 0)) { /* (a fight without a time limit shows no clock) */
         m_timer(&st, now);
     }
     sAlphaAll = 1.0f;

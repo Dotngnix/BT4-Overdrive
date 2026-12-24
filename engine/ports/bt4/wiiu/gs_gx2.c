@@ -29,6 +29,7 @@
 #include "gs_internal.h"
 #include "gs_draw.h"
 #include "gx2_rt.h"
+#include <pthread.h>
 
 extern int Port_PageAspectMilli(void); /* plat_stub.c: the shape of the page shown now */
 
@@ -158,11 +159,26 @@ static void set_pipe(int pipe)
     gx2rt_pipe(prog, p->bkey, (test & 2) ? (p->wmask & 7u) : p->wmask, p->ztst, p->zwrite, p->shadow, p->fx);
 }
 
+/* (BT4_FE_CORE0, below) */
+static pthread_mutex_t sFeLock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t sFeWake = PTHREAD_COND_INITIALIZER, sFeCond = PTHREAD_COND_INITIALIZER;
+static const char *volatile sFeArt;    /* a portrait core 0 needs made (a texture: the render thread's) */
+static volatile int sFeOnCore0;        /* the HUD is being made there */
 #include "hud_gx2.inc"
 #include "hud_modern.inc"
 #include "menu_modern.inc"
 extern uint64_t SDL_GetTicksNS(void);
 
+/* the slot of a draw's constants: its own, or that of the draw it repeats (gs_draw.c GsGpu_VuRunAdd).
+   BT4_PARAM_SHARE=0: each its own */
+static uint32_t draw_slot(uint32_t n)
+{
+    static int on = -1;
+    if (on < 0) {
+        on = getenv("BT4_PARAM_SHARE") == NULL || atoi(getenv("BT4_PARAM_SHARE")) != 0;
+    }
+    return on && gsDraws[n].params != 0 ? gsDraws[n].params - 1 : n;
+}
 /* gs_gl.c draw_params: a draw's Params block (a native pass: its four values) */
 static void draw_params(const GsDraw *d, GxParams *fu)
 {
@@ -220,7 +236,7 @@ static int upload(int which, const void *src, uint32_t bytes)
 
 /* The frame's vertices and indices written straight into GPU-readable memory: two sets of the three arrays
    (gsVerts, gsVuVerts, gsVuIdx), aligned for the GPU, used in turn. A frame fills one set; frame_end draws from it
-   and gives the game the other, which the GPU is done with (gx2rt_frame_begin waited for the frame before). On the
+   and gives the game the other, which the GPU is done with (gx2rt_frame_retire waited for the frame before). On the
    console copying them into the GPU's buffers each frame took 21 % of the game thread in the demo fight (memcpy
    called from frame_end, the alarm profile). BT4_GX2_ZERO_COPY=0, or not enough memory: copied as before. */
 /* (and the uniforms, gsVuUni: each Vu0Uniform is one GPU slot of GX2RT_U_STRIDE bytes on the Wii U, gs_draw.h; the
@@ -288,10 +304,12 @@ static void zc_next(void) /* at the end of frame_end: the game's arrays for the 
 
 extern void Port_CopyFresh(void *dst, const void *src, uint32_t n); /* upload_rt.c */
 
-/* WiiU-PORT-LAB: the chain cache's ring (gs_vu1.c): vertex program vertices kept from frame to frame, 128K of them
-   (6 MB). A frame takes at most an eighth of it and a recording is used while the ring has not gone half way round
+/* WiiU-PORT-LAB: the chain cache's ring (gs_vu1.c): vertex program vertices kept from frame to frame, 384K of them
+   (18 MB). A frame takes at most an eighth of it and a recording is used while the ring has not gone half way round
    since, so what a frame still in flight draws from is never written again. BT4_CHAIN_CACHE=0: none. */
-#define VU_POOL_VERTS (128u * 1024u)
+/* (At 6 MB the models of a big fight, ~4.7 MB in story script 47, did not fit in the half that counts as kept: they
+   pushed each other out and ~170 of 770 chains were walked again in every list) */
+#define VU_POOL_VERTS (384u * 1024u)
 static float *sVuPool;
 static uint32_t sPoolLo = 0xFFFFFFFFu, sPoolHi;
 #define RING_GUARD 4096u
@@ -367,6 +385,12 @@ static void pool_flush(void)
     sPoolHi = 0;
 }
 
+/* (BT4_GPU_PROF, BT4_GPU_MARKS) 0 a picture of GS memory, 1 alpha bytes copied, 2 table pass, 3 other effects, 4 chain
+   cache, 5 vertex programs, 6 2D; 7 more when not into the shown buffer */
+static int draw_kind(const GsDraw *d)
+{
+    return d->native >= 100 ? 0 : (d->native == 5 || d->native == 4) ? 1 : d->native == 3 ? 2 : d->native ? 3 : d->pool ? 4 : d->vu ? 5 : 6;
+}
 /* BT4_RENDER_STATS=1: frame_end by part, every 60 pictures, in microseconds a picture: 0 begin + HUD, 1 streams
    (the frame's arrays to the GPU) + fb uploads, 2 the draws, 3 present, 4 the rest */
 static uint64_t sFeNs[5], sFeT;
@@ -385,6 +409,170 @@ static void fe_mark(int k)
     t = SDL_GetTicksNS();
     if (k >= 0) sFeNs[k] += t - sFeT;
     sFeT = t;
+}
+
+/* BT4_FE_CORE0 (on unless =0; 2: checked): two parts of a fight picture's end that need no GX2 call are made on core 0
+   while the render thread sends the vertices and the draws: each draw's constants, then the fight's HUD. Each part belongs to
+   whoever takes it first: if core 0 is busy the render thread does it itself, as before. */
+enum { FE_NONE, FE_POSTED, FE_TAKEN, FE_DONE };
+static volatile int sFePar, sFeHud;    /* the two parts' state */
+static uint8_t *volatile sFeP;         /* the constants' stream */
+static uint32_t sHudFirst, sHudEnd;
+extern int gPortMenuMode;
+static uint32_t sFeDraws, sFeVerts, sFeCap; /* the game's draws; vertices flushed by the render thread; the stream's slots */
+static int sFeTarget;
+
+static int fe_core0(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        on = getenv("BT4_FE_CORE0") != NULL ? atoi(getenv("BT4_FE_CORE0")) : 1;
+    }
+    return on;
+}
+static void fe_params(uint8_t *p, uint32_t from, uint32_t to)
+{
+    uint32_t n;
+    for (n = from; n < to; n++) { /* (stored little-endian by this code: as the GPU reads them) */
+        if (draw_slot(n) != n) { /* (a fighter's layers, batch after batch: written once) */
+            continue;
+        }
+        gx2rt_claim(p + n * GX2RT_PARAM_STRIDE, (sizeof(GxParams) + 31u) & ~31u); /* (written whole: not read first) */
+        draw_params(&gsDraws[n], (GxParams *)(p + n * GX2RT_PARAM_STRIDE));
+    }
+}
+static int fe_take(volatile int *part)
+{
+    int mine;
+    pthread_mutex_lock(&sFeLock);
+    mine = *part == FE_POSTED;
+    if (mine) {
+        *part = FE_TAKEN;
+    }
+    pthread_mutex_unlock(&sFeLock);
+    return mine;
+}
+static void fe_set(volatile int *part, int v)
+{
+    pthread_mutex_lock(&sFeLock);
+    *part = v;
+    pthread_cond_broadcast(v == FE_POSTED ? &sFeWake : &sFeCond);
+    pthread_mutex_unlock(&sFeLock);
+}
+static void hud_rest(int target);
+extern void Port_TL(int id, int arg); /* gs_core.c: the flight recorder's mark */
+static void *fe_thread(void *arg)
+{
+    (void)arg;
+    for (;;) {
+        pthread_mutex_lock(&sFeLock);
+        while (sFePar != FE_POSTED && sFeHud != FE_POSTED) {
+            pthread_cond_wait(&sFeWake, &sFeLock);
+        }
+        pthread_mutex_unlock(&sFeLock);
+        if (fe_take(&sFePar)) {
+            Port_TL(40, 0);
+            fe_params(sFeP, 0, sFeDraws);
+            gx2rt_flush_slots(sFeP, sFeDraws, GX2RT_PARAM_STRIDE, (uint32_t)sizeof(GxParams));
+            fe_set(&sFePar, FE_DONE);
+            Port_TL(41, 0);
+        }
+        if (fe_take(&sFeHud)) {
+            Port_TL(40, 1);
+            sFeOnCore0 = 1;
+            modern_append(sFeTarget);
+            sFeOnCore0 = 0;
+            gx2rt_flush_range(&gsVerts[sFeVerts], (gsVertCount - sFeVerts) * (uint32_t)sizeof(Vtx));
+            fe_set(&sFeHud, FE_DONE);
+            Port_TL(41, 1);
+        }
+    }
+    return NULL;
+}
+static int fe_ready(void)
+{
+    static int made = -1;
+    extern int Port_ThreadCore0(void *(*fn)(void *), void *arg);
+    if (made < 0) {
+        made = fe_core0() != 0 && Port_ThreadCore0(fe_thread, NULL);
+    }
+    return made;
+}
+/* the constants: ours if core 0 has not begun, else waited for; then the GPU's caches */
+static void fe_params_join(void)
+{
+    if (sFePar == FE_NONE) {
+        return;
+    }
+    if (fe_take(&sFePar)) {
+        fe_params(sFeP, 0, sFeDraws);
+        gx2rt_flush_slots(sFeP, sFeDraws, GX2RT_PARAM_STRIDE, (uint32_t)sizeof(GxParams));
+    } else {
+        pthread_mutex_lock(&sFeLock);
+        while (sFePar != FE_DONE) {
+            pthread_cond_wait(&sFeCond, &sFeLock);
+        }
+        pthread_mutex_unlock(&sFeLock);
+    }
+    sFePar = FE_NONE;
+    if (fe_core0() == 2) {
+        static unsigned checked, bad;
+        GxParams want;
+        uint32_t n;
+        for (n = 0; n < sFeDraws; n++) {
+            if (draw_slot(n) == n) {
+                draw_params(&gsDraws[n], &want);
+                checked++;
+                bad += memcmp(&want, sFeP + n * GX2RT_PARAM_STRIDE, sizeof want) != 0;
+            }
+        }
+        if (gGsFrame % 256 == 0) {
+            printf("gx2: constants made on core 0: %u draws checked, %u differed\n", checked, bad);
+        }
+    }
+    gx2rt_stream_gpu(GX2RT_S_PARAMS, sFeCap * GX2RT_PARAM_STRIDE);
+}
+/* the HUD: the same; a portrait it needs is made here meanwhile. Then its vertices and constants. */
+static void fe_hud_join(void)
+{
+    uint32_t n;
+    if (sFeHud == FE_NONE) {
+        return;
+    }
+    if (fe_take(&sFeHud)) {
+        modern_append(sFeTarget);
+        gx2rt_flush_range(&gsVerts[sFeVerts], (gsVertCount - sFeVerts) * (uint32_t)sizeof(Vtx));
+    } else {
+        pthread_mutex_lock(&sFeLock);
+        while (sFeHud != FE_DONE) {
+            if (sFeArt != NULL) {
+                const char *path = sFeArt;
+                pthread_mutex_unlock(&sFeLock);
+                m_art_get(path);
+                pthread_mutex_lock(&sFeLock);
+                sFeArt = NULL;
+                pthread_cond_broadcast(&sFeCond);
+                continue;
+            }
+            pthread_cond_wait(&sFeCond, &sFeLock);
+        }
+        pthread_mutex_unlock(&sFeLock);
+    }
+    sFeHud = FE_NONE;
+    n = gsVertCount;
+    hud_rest(sFeTarget);
+    gx2rt_flush_range(&gsVerts[n], (gsVertCount - n) * (uint32_t)sizeof(Vtx));
+    if (gsDrawCount > sFeCap) { /* (never seen: the HUD is a few draws) */
+        gsDrawCount = sFeCap;
+    }
+    sHudEnd = gsDrawCount;
+    for (n = sFeDraws; n < gsDrawCount; n++) {
+        gsDraws[n].params = 0;
+    }
+    fe_params(sFeP, sFeDraws, gsDrawCount);
+    gx2rt_flush_slots(sFeP + sFeDraws * GX2RT_PARAM_STRIDE, gsDrawCount - sFeDraws, GX2RT_PARAM_STRIDE, (uint32_t)sizeof(GxParams));
+    gx2rt_stream_gpu(GX2RT_S_PARAMS, sFeCap * GX2RT_PARAM_STRIDE);
+    gx2rt_stream_gpu(GX2RT_S_VERTS, gsVertCount * (uint32_t)sizeof(Vtx));
 }
 
 /* (sStNs, BT4_RENDER_STATS: streams' vertex arrays, params, uniforms) */
@@ -411,11 +599,8 @@ static void streams(void)
     sStCnt[0] += gsVertCount + gsVuVertCount;
     sStCnt[1] += gsVuIdxCount;
     sStCnt[2] += gsVuUniCount;
-    if ((p = gx2rt_stream(GX2RT_S_PARAMS, gsDrawCount * GX2RT_PARAM_STRIDE)) != NULL) {
-        for (n = 0; n < gsDrawCount; n++) { /* (stored little-endian by this code: as the GPU reads them) */
-            gx2rt_claim(p + n * GX2RT_PARAM_STRIDE, (sizeof(GxParams) + 31u) & ~31u); /* (written whole: not read first) */
-            draw_params(&gsDraws[n], (GxParams *)(p + n * GX2RT_PARAM_STRIDE));
-        }
+    if (sFePar == FE_NONE && (p = gx2rt_stream(GX2RT_S_PARAMS, gsDrawCount * GX2RT_PARAM_STRIDE)) != NULL) {
+        fe_params(p, 0, gsDrawCount);
         gx2rt_stream_done_slots(GX2RT_S_PARAMS, gsDrawCount, GX2RT_PARAM_STRIDE, (uint32_t)sizeof(GxParams));
     }
     t0 = t1 ? SDL_GetTicksNS() : 0;
@@ -430,6 +615,7 @@ static void streams(void)
         gx2rt_stream_done_slots(GX2RT_S_U, gsVuUniCount, GX2RT_U_STRIDE, VU0_UNIFORM_USED);
     }
     if (t0) sStNs[2] += SDL_GetTicksNS() - t0;
+    fe_params_join();
 }
 
 /* gs_core.c (patch 0009): a row of a 32-bit buffer, alpha 0xFF */
@@ -527,7 +713,6 @@ static void trace(int best)
    their resolution (gx2rt_overlay), not into the GS picture: there they were rasterised at 512 x 448 and scaled up
    with it, and text and bars came out soft and stepped (reported). BT4_HUD_IN_PICTURE=1: into the picture, as
    before (to compare). */
-static uint32_t sHudFirst, sHudEnd;
 
 /* BT4_HUD_SHARP (on unless =0): the game's own 2D HUD and text (draws the game marks as HUD, gs_draw.c's d.hud:
    gauges' leftovers, pause menu, captions, subtitles, notices) drawn over the screens at their resolution too, in
@@ -543,10 +728,46 @@ static int hud_sharp_on(void)
     }
     return on;
 }
+/* BT4_FLAT_LOW (on unless =0): the plain layers over the whole picture that come before the rest of the game's HUD (three in
+   every picture of a story fight, their alpha 0 most of the time) stay in the 512 x 448 picture, at their place in the game's order: over the TV's and
+   the GamePad's pixels they were 11 ms of the GPU's time a picture, and one colour is the same scaled up. One that has
+   letters or gauges before it (a fade over them) still goes over the screens, after them. */
+static uint32_t sSharpFrom; /* the first draw that may go over the screens */
 static int hud_sharp(const GsDraw *d)
 {
-    return sSharpTarget >= 0 && d->hud != 0 && d->target == sSharpTarget && !d->vu && !d->pool && !d->native &&
+    return sSharpTarget >= 0 && d >= gsDraws + sSharpFrom && d->hud != 0 && d->target == sSharpTarget && !d->vu && !d->pool && !d->native &&
            !d->tex_is_target && !d->wall;
+}
+static int flat_layer(const GsDraw *d)
+{
+    float x0 = 1e9f, y0 = 1e9f, x1 = -1e9f, y1 = -1e9f, area = 0.0f;
+    uint32_t k;
+    if (d->tex != white_tex() || sPipes[d->pipeline].topo != 0 || d->count < 6 || d->count > 192 || d->scissor[0] > 0 || d->scissor[1] > 0) {
+        return 0;
+    }
+    for (k = 0; k + 2 < d->count; k += 3) {
+        const Vtx *a = &gsVerts[d->first + k], *b = a + 1, *c = a + 2;
+        float cr = (b->x - a->x) * (c->y - a->y) - (c->x - a->x) * (b->y - a->y);
+        area += (cr < 0.0f ? -cr : cr) * 0.5f;
+        x0 = m_min(x0, m_min(a->x, m_min(b->x, c->x)));
+        y0 = m_min(y0, m_min(a->y, m_min(b->y, c->y)));
+        x1 = m_max(x1, m_max(a->x, m_max(b->x, c->x)));
+        y1 = m_max(y1, m_max(a->y, m_max(b->y, c->y)));
+    }
+    return x0 <= 0.0f && y0 <= 0.0f && x1 >= 511.0f && y1 >= 447.0f && area >= 0.99f * (x1 - x0) * (y1 - y0);
+}
+static void sharp_from(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        on = getenv("BT4_FLAT_LOW") == NULL || atoi(getenv("BT4_FLAT_LOW")) != 0;
+    }
+    sSharpFrom = 0;
+    if (on && sSharpTarget >= 0) {
+        while (sSharpFrom < gsDrawCount && (!hud_sharp(&gsDraws[sSharpFrom]) || flat_layer(&gsDraws[sSharpFrom]))) {
+            sSharpFrom++;
+        }
+    }
 }
 void gs_hud_overlay(void) /* (gx2_rt.c's present calls it, over each screen, after gx2rt_overlay_set(1)) */
 {
@@ -562,6 +783,9 @@ void gs_hud_overlay(void) /* (gx2_rt.c's present calls it, over each screen, aft
         gx2rt_blend_color(float_bits(d->blendc));
         gx2rt_scissor(d->scissor[0], d->scissor[1], d->scissor[2] > 0 ? d->scissor[2] : 1, d->scissor[3] > 0 ? d->scissor[3] : 1);
         gx2rt_draw(0, sPipes[d->pipeline].topo, d->first, d->count);
+    }
+    if (gx2rt_marks_on()) {
+        gx2rt_mark(19);
     }
     for (n = sHudFirst; n < sHudEnd && n < gsDrawCount; n++) {
         const GsDraw *d = &gsDraws[n];
@@ -589,9 +813,36 @@ void Port_HudGetOffset(int group, int *x, int *y)
 }
 
 extern int Port_HeapProbe(int where);
+/* what goes over the picture after the fight's HUD (it can make textures: the render thread's) */
+static void hud_rest(int target)
+{
+    menu_append(target);   /* menu_modern.inc */
+    hud_append(target);    /* the mods' HUD (hud_gx2.inc) */
+    fps_overlay(target);
+}
+
+/* the most a list has needed of its arrays (gs_draw.h MAX_VERTS ...): said each time it grows by a sixteenth of them */
+static void lists_peak(void)
+{
+    static uint32_t peak[4];
+    static const uint32_t cap[4] = {MAX_VERTS, MAX_VU_VERTS, MAX_VU_IDX, MAX_VU_UNIFORMS};
+    const uint32_t now[4] = {gsVertCount, gsVuVertCount, gsVuIdxCount, gsVuUniCount};
+    int k, said = 0;
+    for (k = 0; k < 4; k++) {
+        if (now[k] > peak[k] + cap[k] / 16u) {
+            peak[k] = now[k];
+            said = 1;
+        }
+    }
+    if (said) {
+        printf("gx2: the most in a list so far: %u%% of the vertices, %u%% of the vertex programs', %u%% of their indices, %u%% of their constants\n",
+               peak[0] * 100u / cap[0], peak[1] * 100u / cap[1], peak[2] * 100u / cap[2], peak[3] * 100u / cap[3]);
+    }
+}
+
 static void frame_end(void)
 {
-    int cur = -1, best, i;
+    int cur = -1, best, i, inPicture, ahead;
     uint32_t n;
     fe_mark(-1);
 
@@ -601,8 +852,32 @@ static void frame_end(void)
                 gGsFrame, gsDrawCount, gsVertCount + gsVuVertCount, gsTargetCount, gsTexCount, sPipeCount, gsSkipped, gsNative);
     }
     gx2rt_frame_begin();
+    lists_peak();
     sHudFirst = sHudEnd = gsDrawCount;
-    if (gGsMainFbp >= 0) { /* the mods' HUD over the shown picture (hud_gx2.inc) */
+    {
+        static int v = -1;
+        if (v < 0) {
+            /* Over the screens at their resolution (gs_hud_overlay) unless BT4_HUD_IN_PICTURE=1. (It was into the
+               picture on the console: the overlay was a function pointer stored by this wpl-le code, byte-swapped
+               for gx2_rt.c, which jumped to a heap address through it; now a flag set by a call, 2026-12-22) */
+            v = getenv("BT4_HUD_IN_PICTURE") != NULL && atoi(getenv("BT4_HUD_IN_PICTURE")) != 0;
+        }
+        inPicture = v;
+    }
+    /* (the menus' text makes textures and the GPU's tests look at the whole list: those pictures as before) */
+    ahead = zc_active() && !inPicture && !gPortMenuMode && gGsMainFbp >= 0 && fe_ready() && getenv("BT4_GPU_PROF") == NULL &&
+            getenv("BT4_GX2_TRACE_FRAME") == NULL && getenv("BT4_HUD_TIME") == NULL;
+    if (ahead) {
+        sFeTarget = GsDraw_TargetGet((uint32_t)gGsMainFbp, 0);
+        sFeDraws = gsDrawCount;
+        sFeVerts = gsVertCount;
+        sFeCap = gsDrawCount + 128u < MAX_DRAWS ? gsDrawCount + 128u : MAX_DRAWS;
+        ahead = (sFeP = gx2rt_stream(GX2RT_S_PARAMS, sFeCap * GX2RT_PARAM_STRIDE)) != NULL;
+    }
+    if (ahead) {
+        fe_set(&sFePar, FE_POSTED);
+    }
+    if (!ahead && gGsMainFbp >= 0) { /* the HUD over the shown picture */
         {   /* (BT4_HUD_TIME=1: the HUD's own time, in err.txt every 300 frames) */
             static int timeIt = -1;
             static uint64_t spent, most;
@@ -625,24 +900,17 @@ static void frame_end(void)
                 }
             }
         }
-        menu_append(GsDraw_TargetGet((uint32_t)gGsMainFbp, 0)); /* menu_modern.inc */
-        hud_append(GsDraw_TargetGet((uint32_t)gGsMainFbp, 0));
-        fps_overlay(GsDraw_TargetGet((uint32_t)gGsMainFbp, 0));
+        hud_rest(GsDraw_TargetGet((uint32_t)gGsMainFbp, 0));
     }
-    {
-        static int inPicture = -1;
-        if (inPicture < 0) {
-            /* Over the screens at their resolution (gs_hud_overlay) unless BT4_HUD_IN_PICTURE=1. (It was into the
-               picture on the console: the overlay was a function pointer stored by this wpl-le code, byte-swapped
-               for gx2_rt.c, which jumped to a heap address through it; now a flag set by a call, 2026-12-22) */
-            inPicture = getenv("BT4_HUD_IN_PICTURE") != NULL && atoi(getenv("BT4_HUD_IN_PICTURE")) != 0;
-        }
-        sHudEnd = inPicture ? sHudFirst : gsDrawCount;
-        sSharpTarget = !inPicture && hud_sharp_on() && gGsMainFbp >= 0 ? GsDraw_TargetGet((uint32_t)gGsMainFbp, 0) : -1;
-    }
+    sHudEnd = inPicture ? sHudFirst : gsDrawCount;
+    sSharpTarget = !inPicture && hud_sharp_on() && gGsMainFbp >= 0 ? GsDraw_TargetGet((uint32_t)gGsMainFbp, 0) : -1;
+    sharp_from();
     fe_mark(0);
     streams();
     fb_uploads();
+    if (ahead) { /* (only now: the HUD's vertices and draws go after the game's, whose counts streams() read) */
+        fe_set(&sFeHud, FE_POSTED);
+    }
     fe_mark(1);
 
     static int traceFrame = -2;
@@ -660,6 +928,7 @@ static void frame_end(void)
     if (gpMain >= 0) {
         gx2rt_target_mem1(gpMain); /* (BT4_MAIN_MEM1, else nothing) */
     }
+    int markKind = -1;
     if (gprof < 0) {
         gprof = getenv("BT4_GPU_PROF") != NULL && atoi(getenv("BT4_GPU_PROF")) != 0;
     }
@@ -667,14 +936,24 @@ static void frame_end(void)
         gpAcc[14] += gx2rt_drain();
         cur = -1;
     }
-    for (n = 0; n < gsDrawCount; n++) {
+    if (gx2rt_marks_on()) {
+        gx2rt_mark(17);
+    }
+    for (n = 0; n < (ahead ? sFeDraws : gsDrawCount); n++) {
         const GsDraw *d = &gsDraws[n];
         int shadowStart;
         if ((n >= sHudFirst && n < sHudEnd) || hud_sharp(d)) { /* (the HUD: over the screens, gs_hud_overlay) */
             continue;
         }
+        if (gx2rt_marks_on()) {
+            int k = draw_kind(d) + (d->target == gpMain ? 0 : 7);
+            if (markKind >= 0 && k != markKind) {
+                gx2rt_mark(markKind);
+            }
+            markKind = k;
+        }
         if (gprof) {
-            int k = d->native >= 100 ? 0 : (d->native == 5 || d->native == 4) ? 1 : d->native == 3 ? 2 : d->native ? 3 : d->pool ? 4 : d->vu ? 5 : 6;
+            int k = draw_kind(d);
             if (n > 0) {
                 uint32_t us = gx2rt_drain();
                 const GsDraw *e = &gsDraws[n - 1];
@@ -823,7 +1102,7 @@ static void frame_end(void)
             if (d->vu) {
                 gx2rt_uniform((uint32_t)d->uniform);
             }
-            gx2rt_params(n);
+            gx2rt_params(draw_slot(n));
             gx2rt_textures((uint32_t)d->tex, d->sampler, GX2RT_DATE_COPY, 6, 0, 6);
             gx2rt_blend_color(float_bits(d->blendc));
             if ((t2d & 16) && !d->vu && !d->pool) {
@@ -839,6 +1118,9 @@ static void frame_end(void)
         }
     }
 
+    if (markKind >= 0) {
+        gx2rt_mark(markKind);
+    }
     if (gprof) {
         int k;
         gpAcc[gpPrev] += gx2rt_drain();
@@ -878,6 +1160,7 @@ static void frame_end(void)
             }
         }
     }
+    fe_hud_join();
     fe_mark(2);
     /* the shown buffer: the one sceGsSwapDBuff set up for this frame, else the first target */
     best = gGsMainFbp >= 0 ? GsDraw_TargetGet((uint32_t)gGsMainFbp, 0) : -1;
@@ -915,6 +1198,7 @@ static void frame_end(void)
     for (i = 0; i < gsTargetCount; i++) {
         gsTargets[i].draws = 0;
     }
+    gx2rt_frame_retire(); /* (the set zc_next gives back is the picture before's) */
     zc_next();
     gsVertCount = 0;
     gsVuVertCount = 0;

@@ -1,0 +1,96 @@
+WiiU-PORT-LAB: The cross-fade's copy of the shown frame is made by the render thread
+GX2 belongs to one core: from the game's thread the copy's wait hung the GPU for a second at each story scene change.
+
+--- a/port/src/gs/gs_core.c
++++ b/port/src/gs/gs_core.c
+@@ -2343,11 +2343,14 @@
+ static pthread_mutex_t sLock = PTHREAD_MUTEX_INITIALIZER;
+ static pthread_cond_t sWake = PTHREAD_COND_INITIALIZER, sDone = PTHREAD_COND_INITIALIZER;
+ static int sThreaded;
+-static int sJob;            /* 0 none, 1 init, 2 DMA list, 3 held frame, 4 register, 5 GIF channel */
++static int sJob;            /* 0 none, 1 init, 2 DMA list, 3 held frame, 4 register, 5 GIF channel, 6 a function */
+ static uint32_t sJobTadr;
+ static uint32_t sJobReg, sJobGifQwc;
+ static uint64_t sJobRegData;
+ static int sJobGifChain;
++static int (*sJobFn)(uint32_t, uint8_t *); /* (job 6) */
++static uint8_t *sJobFnBuf;
++static int sJobFnResult;
+ static int sJobTte, sJobResim, sInitResult;
+ /* WiiU-PORT-LAB: how far behind its grid the game was when it handed over the list being drawn (microseconds), for
+    the frame skipping (gs_draw.c skip_decide); -1 without the render thread. Measured on the game's thread at the
+@@ -3578,6 +3581,8 @@
+             sInitResult = GsGpu_Init();
+         } else if (sJob == 4) {
+             reg_write(sJobReg, sJobRegData);
++        } else if (sJob == 6) {
++            sJobFnResult = sJobFn(sJobReg, sJobFnBuf);
+         } else if (sJob == 5) {
+             uint32_t addr = sJobTadr, qwc = sJobGifQwc;
+             int chain = sJobGifChain;
+@@ -3899,6 +3904,27 @@
+     return 1;
+ }
+ 
++/* WiiU-PORT-LAB: a call of the game's thread into the back end (the cross-fade's copy of the shown frame), done by the
++   render thread once it has nothing else: GX2 belongs to one core. From the game's, that copy's wait for the GPU sent
++   it an empty command buffer: the GPU hung and was reset, a second lost each time a story scene faded into the next. */
++static int render_call(int (*fn)(uint32_t, uint8_t *), uint32_t fbp, uint8_t *buf) {
++    int result;
++    if (!sThreaded || pthread_equal(pthread_self(), sThread)) {
++        return fn(fbp, buf);
++    }
++    { extern void GsGpu_InterpPreempt(void); GsGpu_InterpPreempt(); }
++    Port_TL(22, sJob);
++    pthread_mutex_lock(&sLock);
++    while (sJob != 0) pthread_cond_wait(&sDone, &sLock);
++    sJobFn = fn; sJobReg = fbp; sJobFnBuf = buf; sJob = 6;
++    pthread_cond_signal(&sWake);
++    while (sJob != 0) pthread_cond_wait(&sDone, &sLock);
++    result = sJobFnResult;
++    pthread_mutex_unlock(&sLock);
++    Port_TL(23, 0);
++    return result;
++}
++
+ static int render_gif(uint32_t addr, uint32_t qwc, int chain) {
+     if (!sThreaded) { extern void GsGpu_InterpPreempt(void); GsGpu_InterpPreempt(); }
+     if (!sThreaded || pthread_equal(pthread_self(), sThread)) return 0;
+@@ -5110,13 +5136,13 @@
+         {
+             /* First choice: the frame stays on the card as it was drawn and the cross-fade draws from that (the
+                game is handed black, which it uploads and never shows). BT3_XFADE_READ=1: the game's own way. */
+-            extern int GsGpu_Snapshot(uint32_t fbp);
++            extern int GsGpu_Snapshot(uint32_t fbp, uint8_t *none);
+             static unsigned snapFrame = ~0u, snapFbp = ~0u;
+             if (getenv("BT3_XFADE_READ") == NULL) {
+                 if (snapFrame == sFrame && snapFbp == fbp) {
+                     return;
+                 }
+-                if (GsGpu_Snapshot(fbp)) {
++                if (render_call(GsGpu_Snapshot, fbp, NULL)) {
+                     snapFrame = sFrame;
+                     snapFbp = fbp;
+                     return;
+@@ -5124,7 +5150,7 @@
+             }
+         }
+         if (keptFrame != sFrame || keptFbp != fbp) {
+-            if (!GsGpu_ReadFrame(fbp, kept)) {
++            if (!render_call(GsGpu_ReadFrame, fbp, kept)) {
+                 return;
+             }
+             keptFrame = sFrame;
+--- a/port/src/gs/gs_draw.c
++++ b/port/src/gs/gs_draw.c
+@@ -3900,8 +3900,9 @@
+    blocky over the new one (seen by the user as pixelated outlines in an intro). 0 = not kept (the game's own
+    way is used). */
+ #define SNAP_FBP 0x1FF
+-int GsGpu_Snapshot(uint32_t fbp) {
++int GsGpu_Snapshot(uint32_t fbp, uint8_t *none) { /* (both on the render thread: gs_core.c render_call) */
+     int src = GsDraw_TargetGet(fbp, 0), dst;
++    (void)none;
+     if (src < 0 || !gsTargets[src].cleared || gsTargets[src].stale) {
+         src = gGsMainFbp >= 0 ? GsDraw_TargetGet((uint32_t)gGsMainFbp, 0) : -1;
+     }

@@ -15,11 +15,11 @@
  *    is then restored from the context and applied again whole).
  *
  * Synchronisation: the GPU draws frame N while the game computes frame N + 1. The present does not wait for the GPU
- * (WHBGfxFinishRender's GX2DrawDone is left out: gx2rt_present); gx2rt_frame_begin waits for the frame before
- * (GX2DrawDone) before anything of the new one is written into GPU memory, so the streams, the present's
- * constants and the uploaded frame buffers are free again by then. Between the two, while the game records the
- * next frame: a texture the GPU may still read is not overwritten (gx2rt_tex_upload waits) and not freed (its memory
- * is freed after the wait), and targets are freed or resized only after a wait. Waiting at every present cost the
+ * (WHBGfxFinishRender's GX2DrawDone is left out: gx2rt_present). A picture is handed over while the GPU may still
+ * draw the one before (BT4_GPU_AHEAD: what this file writes per picture has two copies, used in turn), and
+ * gx2rt_frame_retire then waits for that one, before the game gets its vertex arrays back: one picture at most is
+ * in flight while the game records the next. Meanwhile a texture the GPU may still read is not overwritten
+ * (gx2rt_tex_upload waits) and not freed (its memory is freed after the wait), and targets are freed or resized only after a wait. Waiting at every present cost the
  * game thread the whole of the GPU's time each frame.
  */
 #include "gx2_rt.h"
@@ -58,6 +58,7 @@ static void gpu_wait(void); /* (the frame in flight, below) */
 #define PRESENT_SLOTS 16
 static uint8_t *sPresentBase, *sPresentU; /* (present_params) */
 static int sPresentNext;
+static uint32_t sTurn; /* (0 or 1: which copy of the streams and of the present's constants this picture uses) */
 static void problem(const char *what, ...)
 {
     static char seen[32][48];
@@ -88,6 +89,21 @@ static volatile int sGx2Core = -1;
 static volatile int sParkReq;
 static void park_point(void);
 #define PARK_NOW() do { if (sParkReq) park_point(); } while (0)
+/* GX2 is the core's it was set up on: a call from another one hands the GPU an empty command buffer at address 0,
+   which hangs it for a second ("CP invalid PM4 type 3 opcode"). Said once per place, with who called. */
+static int off_core(const char *what, void *by)
+{
+    static unsigned shown;
+    if (sGx2Core < 0 || (int)OSGetCoreId() == sGx2Core) {
+        return 0;
+    }
+    if (shown++ < 16) {
+        printf("gx2: %s from core %u, not GX2's %d: called by %08X (submitted %llu)\n", what, (unsigned)OSGetCoreId(), sGx2Core,
+               (unsigned)(uintptr_t)by, (unsigned long long)GX2GetLastSubmittedTimeStamp());
+    }
+    return 1;
+}
+#define ON_CORE(what) off_core(what, __builtin_return_address(0))
 int gx2rt_core(void) { return sGx2Core; }
 /* for the watchdog: the GPU's command timestamps (submitted, finished) */
 void gx2rt_gpu_stamps(unsigned long long *submitted, unsigned long long *retired)
@@ -99,7 +115,13 @@ void gx2rt_gpu_stamps(unsigned long long *submitted, unsigned long long *retired
 /* the last step started, for wiiu_main.c's watchdog (a thread blocked in a Cafe OS call shows no useful PC) */
 volatile const char *gx2rt_where = "none";
 volatile uint32_t gx2rt_draws;
+extern void wpl_fr(uint32_t name, uint32_t a, uint32_t b); /* wiiu_main.c: the flight recorder */
 #define WHERE(s) (gx2rt_where = (s))
+#define WHERE_FR(s) (gx2rt_where = (s), wpl_fr(0x47583220u, (uint32_t)(uintptr_t)gx2rt_where, sCurFrame))
+/* what the next draw has to send (apply) */
+static unsigned sDirty;
+enum { D_PROG = 1, D_BLEND = 2, D_DEPTH = 4, D_SCISSOR = 8, D_PARAMS = 32, D_UNI = 64,
+       D_TEX0 = 128, D_TEX = D_TEX0 * 7 /* a bit for each of the three units */, D_ALL = 1023 };
 
 static void *gpu_alloc(uint32_t align, uint32_t size)
 {
@@ -481,7 +503,10 @@ static void copies_make(void)
 /* ---- the frame in flight -------------------------------------------------------------------------------- */
 static int sInFlight;                          /* a presented frame the GPU may still be drawing */
 static uint32_t sTexFrame[GX2RT_MAX_TEX + 1];  /* the frame (sCurFrame) a texture was last bound in */
-static void *sLater[512];                      /* memory to free once the frame in flight is done */
+static struct { void *p; uint32_t frame; } sLater[512]; /* memory to free once the GPU is done with that frame */
+static uint32_t sDoneFrame;                    /* the newest frame the GPU is known to be done with */
+static int sRecording;                         /* between gx2rt_frame_begin and the present: sCurFrame is not handed over yet */
+static OSTime sStamp[2];                       /* the GPU's time stamp of the last picture's draws and of the one before's */
 static int sLaterCount;
 
 /* BT4_GPU_STATS=1: every 30 pictures, the render thread's time waiting for the GPU at the start of a picture (the
@@ -498,51 +523,163 @@ static int gpu_stats_on(void)
     return on;
 }
 
-static void gpu_wait(void)
+/* what waited for frames up to `frame`: the GPU is done with them */
+static void frames_done(uint32_t frame)
 {
-    int k;
-    if (sInFlight) {
-        OSTime t0 = OSGetTime();
-        uint32_t us;
-        GX2DrawDone(); /* (all of it: the present is the last thing it was given) */
-        sInFlight = 0;
-        us = (uint32_t)OSTicksToMicroseconds(OSGetTime() - t0);
-        sGsWaitUs += us;
-        if (us > 100000) { /* (the console: a GPU that does not finish shows here) */
-            static unsigned shown;
-            if (shown++ < 20) {
-                printf("gx2: the GPU took %u ms to finish frame %u (submitted %llu, retired %llu)\n", (unsigned)(us / 1000),
-                       (unsigned)sCurFrame, (unsigned long long)GX2GetLastSubmittedTimeStamp(),
-                       (unsigned long long)GX2GetRetiredTimeStamp());
-            }
-        }
+    int k, n = 0;
+    if (frame > sDoneFrame) {
+        sDoneFrame = frame;
     }
     for (k = 0; k < sLaterCount; k++) {
-        free(sLater[k]);
+        if (sLater[k].frame <= sDoneFrame) {
+            free(sLater[k].p);
+        } else {
+            sLater[n++] = sLater[k];
+        }
     }
-    sLaterCount = 0;
+    sLaterCount = n;
 }
 
-/* frees memory now if the GPU cannot be using it, after the frame in flight otherwise */
-static void free_after_gpu(void *p, int inUse)
+/* BT4_GPU_MARKS=1: the GPU writes its own clock as it finishes each run of draws of one kind (gx2rt_mark), without
+   being waited for; every 60 pictures the time by kind, in microseconds a picture. A mark's time is from the mark
+   before it to its own. gs_gx2.c names the kinds 0-13; 14 TV, 15 GamePad, 16 swap, 17 what lies before the first draw,
+   18 the picture onto a screen, 19 the game's own HUD over it (14 and 15 are then the rest of each screen) */
+extern void GX2SampleBottomGPUCycle(uint64_t *at);
+extern OSTime GX2GPUTimeToCPUTime(uint64_t cycles);
+#define MARKS 512
+static uint64_t sMark[2][MARKS] __attribute__((aligned(64)));
+static uint8_t sMarkKind[2][MARKS];
+static uint32_t sMarkN[2], sMarkPic, sMarkLost, sMarkWait;
+int gx2rt_marks_on(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        on = getenv("BT4_GPU_MARKS") != NULL && atoi(getenv("BT4_GPU_MARKS")) != 0;
+    }
+    return on;
+}
+void gx2rt_mark(int kind)
+{
+    uint32_t n = sMarkN[sMarkPic];
+    if (!gx2rt_marks_on()) {
+        return;
+    }
+    if (n >= MARKS) {
+        sMarkLost++;
+        return;
+    }
+    sMarkKind[sMarkPic][n] = (uint8_t)kind;
+    sMarkN[sMarkPic] = n + 1;
+    GX2SampleBottomGPUCycle(&sMark[sMarkPic][n]);
+}
+/* (after gx2rt_frame_retire's wait: the picture before the one just handed over is done, its swap may not be) */
+static void marks_take(void)
+{
+    static uint64_t us[20], waitUs;
+    static uint32_t cnt[20], pics, bad;
+    static OSTime last;
+    uint32_t pic = sMarkPic ^ 1, k;
+    if (!gx2rt_marks_on()) {
+        return;
+    }
+    DCInvalidateRange(sMark[pic], sizeof sMark[pic]);
+    for (k = 0; k < sMarkN[pic]; k++) {
+        OSTime t = GX2GPUTimeToCPUTime(sMark[pic][k]);
+        int64_t d = last != 0 ? (int64_t)OSTicksToMicroseconds(t - last) : 0;
+        if (d < 0 || d > 1000000) {
+            if (bad++ < 4) {
+                printf("gpu marks: mark %u of kind %u reads %016llX\n", (unsigned)k, sMarkKind[pic][k], (unsigned long long)sMark[pic][k]);
+            }
+            d = 0;
+        }
+        us[sMarkKind[pic][k]] += (uint64_t)d;
+        cnt[sMarkKind[pic][k]]++;
+        last = t;
+    }
+    waitUs += sMarkWait;
+    sMarkWait = 0;
+    if (++pics == 60) {
+        printf("gpu marks (us/runs a picture), waited for the GPU %u:", (unsigned)(waitUs / 60));
+        for (k = 0; k < 20; k++) {
+            if (cnt[k] != 0) {
+                printf(" %u:%u/%u", (unsigned)k, (unsigned)(us[k] / 60), (unsigned)((cnt[k] + 30) / 60));
+            }
+        }
+        printf("; lost %u, bad %u\n", (unsigned)sMarkLost, (unsigned)bad);
+        memset(us, 0, sizeof us);
+        memset(cnt, 0, sizeof cnt);
+        waitUs = 0;
+        pics = 0;
+    }
+    memset(sMark[pic], 0, sizeof sMark[pic]);
+    DCFlushRange(sMark[pic], sizeof sMark[pic]);
+    sMarkN[pic] = 0;
+    sMarkPic = pic;
+}
+
+static void wait_count(OSTime t0)
+{
+    uint32_t us = (uint32_t)OSTicksToMicroseconds(OSGetTime() - t0);
+    sGsWaitUs += us;
+    sMarkWait += us;
+    if (us > 100000) { /* (the console: a GPU that does not finish shows here) */
+        static unsigned shown;
+        if (shown++ < 20) {
+            printf("gx2: the GPU took %u ms to finish frame %u (submitted %llu, retired %llu)\n", (unsigned)(us / 1000),
+                   (unsigned)sCurFrame, (unsigned long long)GX2GetLastSubmittedTimeStamp(),
+                   (unsigned long long)GX2GetRetiredTimeStamp());
+        }
+    }
+}
+
+/* everything handed over, the swap too */
+static void gpu_wait(void)
+{
+    ON_CORE("gpu_wait");
+    if (sInFlight) {
+        OSTime t0 = OSGetTime();
+        GX2DrawDone();
+        sInFlight = 0;
+        wait_count(t0);
+    }
+    frames_done(sCurFrame - (sRecording ? 1u : 0u));
+}
+
+/* BT4_GPU_AHEAD (on unless =0; 2: checked): a picture's draws are handed over while the GPU may still be at the
+   picture before's. Before, GX2DrawDone stood at the start of every frame end: 3 to 9 ms a picture of the render
+   thread in a story fight, with the scan-buffer swap in it, and the GPU without work until the draws were recorded. */
+static int gpu_ahead(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("BT4_GPU_AHEAD");
+        on = e == NULL ? 1 : atoi(e);
+    }
+    return on;
+}
+
+/* frees memory now if the GPU cannot be using it (last used in `frame`), after that frame otherwise */
+static void free_after_gpu(void *p, uint32_t frame)
 {
     if (p == NULL) {
         return;
     }
-    if (!inUse || !sInFlight) {
-        free(p);
+    if (frame > sDoneFrame && sLaterCount == (int)(sizeof sLater / sizeof sLater[0])) {
+        GX2DrawDone();
+        sInFlight = 0;
+        frames_done(sCurFrame);
+        sDoneFrame = sCurFrame - (sRecording ? 1u : 0u);
+    } else if (frame > sDoneFrame) {
+        sLater[sLaterCount].p = p;
+        sLater[sLaterCount++].frame = frame;
         return;
     }
-    if (sLaterCount == (int)(sizeof sLater / sizeof sLater[0])) {
-        gpu_wait();
-        free(p);
-        return;
-    }
-    sLater[sLaterCount++] = p;
+    free(p);
 }
 
 void gx2rt_target_free(int i)
 {
+    ON_CORE("target_free");
     Target *t = &sTgt[i];
     if (i < 0 || i >= GX2RT_MAX_TARGETS || !t->live) {
         return;
@@ -570,6 +707,7 @@ static int depth_tiled_view(void)
 
 int gx2rt_target_create(int i)
 {
+    ON_CORE("target_create");
     PARK_NOW();
     WHERE("target_create");
     Target *t;
@@ -665,6 +803,7 @@ static void linear_fill(GX2Texture *t, uint32_t w, uint32_t h, const void *rgba)
 
 uint32_t gx2rt_tex_create(uint32_t w, uint32_t h)
 {
+    ON_CORE("tex_create");
     PARK_NOW();
     WHERE("tex_create");
     uint32_t i;
@@ -672,6 +811,17 @@ uint32_t gx2rt_tex_create(uint32_t w, uint32_t h)
     if (w == 0 || h == 0 || w > 8192 || h > 8192) {
         problem("texture size %ux%u refused", (unsigned)w, (unsigned)h);
         return 0;
+    }
+    {   /* (test) BT4_TEX_FAIL=n: from the 2000th on, no memory for every n-th texture */
+        static int nth = -1;
+        static unsigned made;
+        if (nth < 0) {
+            nth = getenv("BT4_TEX_FAIL") != NULL ? atoi(getenv("BT4_TEX_FAIL")) : 0;
+        }
+        if (nth > 0 && ++made > 2000 && made % (unsigned)nth == 0) {
+            problem("out of memory (BT4_TEX_FAIL)");
+            return 0;
+        }
     }
     for (i = 1; i <= GX2RT_MAX_TEX && sTex[i] != NULL; i++) {
     }
@@ -684,17 +834,19 @@ uint32_t gx2rt_tex_create(uint32_t w, uint32_t h)
         return 0;
     }
     sTex[i] = t;
+    sDirty |= D_TEX;
     sTexUsed++;
     return i;
 }
 
 int gx2rt_tex_upload(uint32_t tex, uint32_t w, uint32_t h, const void *rgba)
 {
+    ON_CORE("tex_upload");
     PARK_NOW();
     if (tex == 0 || tex > GX2RT_MAX_TEX || sTex[tex] == NULL) {
         return 0;
     }
-    if (sInFlight && sTexFrame[tex] == sCurFrame) {
+    if (sInFlight && sTexFrame[tex] > sDoneFrame) {
         gpu_wait(); /* new contents for a texture the frame in flight reads (menus' previews, a movie) */
     }
     linear_fill(sTex[tex], w, h, rgba);
@@ -703,12 +855,14 @@ int gx2rt_tex_upload(uint32_t tex, uint32_t w, uint32_t h, const void *rgba)
 
 void gx2rt_tex_free(uint32_t tex)
 {
+    ON_CORE("tex_free");
     if (tex == 0 || tex > GX2RT_MAX_TEX || sTex[tex] == NULL) {
         return;
     }
-    free_after_gpu(sTex[tex]->surface.image, sTexFrame[tex] == sCurFrame);
+    free_after_gpu(sTex[tex]->surface.image, sTexFrame[tex]);
     free(sTex[tex]); /* (the GPU has the texture's registers in its commands; only the image is read) */
     sTex[tex] = NULL;
+    sDirty |= D_TEX;
     sTexFrame[tex] = 0;
     sTexUsed--;
 }
@@ -796,45 +950,50 @@ int __attribute__((noinline)) Port_HeapProbe(int where)
 
 void gx2rt_frame_begin(void)
 {
+    ON_CORE("frame_begin");
     Port_HeapProbe(1);
     PARK_NOW();
-    WHERE("frame_begin");
-    gpu_wait(); /* the frame before is drawn: its streams and constants may be written again */
+    WHERE_FR("frame_begin");
+    if (!gpu_ahead()) {
+        gpu_wait();
+    }
+    sTurn ^= 1;
     sPresentNext = 0;
     sCurFrame++;
+    sRecording = 1;
 }
 
 /* ---- the frame's streams --------------------------------------------------------------------------------- */
-static uint8_t *sStream[GX2RT_STREAMS];
-static uint32_t sStreamCap[GX2RT_STREAMS], sStreamLen[GX2RT_STREAMS];
+static uint8_t *sStream[GX2RT_STREAMS];                /* what this picture's draws read */
+static uint32_t sStreamLen[GX2RT_STREAMS];
+static uint8_t *sOwn[2][GX2RT_STREAMS];                /* this file's buffers, a picture one, the next the other (sTurn) */
+static uint32_t sOwnCap[2][GX2RT_STREAMS];
+
+static void stream_set(int which, void *p)
+{
+    sStream[which] = p;
+    sDirty |= D_PARAMS | D_UNI;
+}
 
 void *gx2rt_stream(int which, uint32_t bytes)
 {
     if (which < 0 || which >= GX2RT_STREAMS) {
         return NULL;
     }
-    if (bytes > sStreamCap[which]) {
+    if (bytes > sOwnCap[sTurn][which]) {
         uint32_t cap = bytes + bytes / 4 + 4096;
-        if (sStreamCap[which] != 0) { /* (cap 0: none, or memory of gs_gx2.c's, gx2rt_stream_use) */
-            free(sStream[which]);
-        }
-        sStream[which] = gpu_alloc(GX2_UNIFORM_BLOCK_ALIGNMENT, cap);
-        sStreamCap[which] = sStream[which] != NULL ? cap : 0;
-        if (sStream[which] == NULL) {
-            return NULL;
-        }
+        free(sOwn[sTurn][which]); /* (last used two pictures ago: gx2rt_frame_retire) */
+        sOwn[sTurn][which] = gpu_alloc(GX2_UNIFORM_BLOCK_ALIGNMENT, cap);
+        sOwnCap[sTurn][which] = sOwn[sTurn][which] != NULL ? cap : 0;
     }
+    stream_set(which, sOwn[sTurn][which]);
     return sStream[which];
 }
 
 void gx2rt_stream_use(int which, void *p)
 {
     if (which >= 0 && which < GX2RT_STREAMS) {
-        if (sStreamCap[which] != 0 && sStream[which] != p) {
-            free(sStream[which]); /* (this file's own, from copied frames: the GPU is done with it, frame_begin) */
-        }
-        sStream[which] = p;
-        sStreamCap[which] = 0; /* (not this file's: gx2rt_stream would allocate its own again) */
+        stream_set(which, p);
     }
 }
 
@@ -850,6 +1009,51 @@ static int index_swap(void)
         on = getenv("BT4_GX2_INDEX_SWAP") != NULL && atoi(getenv("BT4_GX2_INDEX_SWAP")) != 0;
     }
     return on;
+}
+
+/* BT4_GPU_AHEAD=2: a sum of what the GPU reads of a picture, when it is handed over and when the GPU is done */
+static struct { const uint8_t *p[GX2RT_STREAMS]; uint32_t len[GX2RT_STREAMS], sum; } sGaPic[2];
+static uint32_t ga_sum(int turn)
+{
+    uint32_t sum = 0, k, w;
+    for (k = 0; k < GX2RT_STREAMS; k++) {
+        const uint32_t *x = (const uint32_t *)sGaPic[turn].p[k];
+        for (w = 0; x != NULL && w < sGaPic[turn].len[k] / 4; w++) {
+            sum = ((sum << 5) | (sum >> 27)) ^ x[w];
+        }
+    }
+    return sum;
+}
+static void ga_note(void)
+{
+    if (gpu_ahead() == 2) {
+        memcpy(sGaPic[sTurn].p, sStream, sizeof sStream);
+        memcpy(sGaPic[sTurn].len, sStreamLen, sizeof sStreamLen);
+        sGaPic[sTurn].sum = ga_sum((int)sTurn);
+    }
+}
+
+/* after the present: the picture before the one just handed over is waited for (its draws, not its swap); its
+   streams and vertex arrays may then be written again */
+void gx2rt_frame_retire(void)
+{
+    if (sStamp[1] != 0 && GX2GetRetiredTimeStamp() < sStamp[1]) {
+        OSTime t0 = OSGetTime();
+        WHERE_FR("frame_retire");
+        GX2WaitTimeStamp(sStamp[1]);
+        wait_count(t0);
+    }
+    if (gpu_ahead() == 2 && sStamp[1] != 0) {
+        static uint32_t checked, bad, early;
+        early += GX2GetRetiredTimeStamp() < sStamp[1];
+        bad += ga_sum((int)(sTurn ^ 1)) != sGaPic[sTurn ^ 1].sum;
+        if (++checked % 256 == 0) {
+            printf("gx2: pictures handed over ahead: %u checked, %u differed, %u not done after the wait\n", (unsigned)checked,
+                   (unsigned)bad, (unsigned)early);
+        }
+    }
+    frames_done(sCurFrame - 1);
+    marks_take();
 }
 
 void gx2rt_stream_done(int which, uint32_t bytes)
@@ -894,6 +1098,33 @@ void gx2rt_stream_done_slots(int which, uint32_t count, uint32_t stride, uint32_
     GX2Invalidate(kMode[which], sStream[which], count * stride); /* (the GPU's caches only) */
 }
 
+/* for gs_gx2.c's work on core 0 (BT4_FE_CORE0): the written bytes out of the core's cache (no GX2 call: any core) ... */
+void gx2rt_flush_slots(const void *p, uint32_t count, uint32_t stride, uint32_t used)
+{
+    uint32_t k;
+    for (k = 0; k < count; k++) {
+        DCFlushRangeNoSync((const uint8_t *)p + k * stride, used);
+    }
+    __asm__ volatile("sync" ::: "memory");
+}
+void gx2rt_flush_range(const void *p, uint32_t bytes)
+{
+    if (bytes != 0) {
+        DCFlushRange((void *)(uintptr_t)p, bytes);
+    }
+}
+/* ... and then, on the render thread, the stream's length and the GPU's caches */
+void gx2rt_stream_gpu(int which, uint32_t bytes)
+{
+    ON_CORE("stream_gpu");
+    sStreamLen[which] = bytes;
+    if (bytes != 0) {
+        GX2Invalidate(which == GX2RT_S_PARAMS || which == GX2RT_S_U ? GX2_INVALIDATE_MODE_UNIFORM_BLOCK : GX2_INVALIDATE_MODE_ATTRIBUTE_BUFFER,
+                      sStream[which], bytes);
+    }
+    sDirty |= D_PARAMS;
+}
+
 void gx2rt_claim(void *p, uint32_t bytes)
 {
     uintptr_t a = (uintptr_t)p, e = a + bytes;
@@ -919,7 +1150,6 @@ static struct {
     uint32_t params, uni;
     int haveParams, haveUni;
 } sWant;
-static unsigned sDirty;
 /* the HUD drawn over the TV or GamePad picture at its own resolution (gx2rt_present, gx2rt_overlay) */
 static int sOverlay, sOvW, sOvH;
 static float sOvX, sOvY, sOvPW, sOvPH; /* the picture's rectangle on the screen's buffer (overlay_on) */
@@ -929,7 +1159,19 @@ static float sOvX, sOvY, sOvPW, sOvPH; /* the picture's rectangle on the screen'
 static int sOverlayWant;
 extern void gs_hud_overlay(void); /* gs_gx2.c */
 void gx2rt_overlay_set(int on) { sOverlayWant = on; }
-enum { D_PROG = 1, D_BLEND = 2, D_DEPTH = 4, D_SCISSOR = 8, D_TEX = 16, D_PARAMS = 32, D_UNI = 64, D_ALL = 127 };
+/* BT4_GX2_MEMO (on unless =0): a texture unit, a constants slot or a uniform slot that is already set is not sent
+   again (blend, depth and scissor never were): most draws differ from the one before only in one of them. What is
+   behind a handle can change only with a texture made or freed, a target moved or a stream turned, which mark all
+   of it. =2: what is left out is compared with what was sent last. */
+static struct { const void *tex[3], *image[3], *samp[3], *params, *uni; } sSent;
+static int memo_mode(void)
+{
+    static int mode = -1;
+    if (mode < 0) {
+        mode = getenv("BT4_GX2_MEMO") != NULL ? atoi(getenv("BT4_GX2_MEMO")) : 1;
+    }
+    return mode;
+}
 
 static void restore(void)
 {
@@ -1141,23 +1383,35 @@ void gx2rt_scissor(int x, int y, int w, int h)
 
 void gx2rt_textures(uint32_t t0, int s0, uint32_t t1, int s1, uint32_t t2, int s2)
 {
-    sWant.tex[0] = t0, sWant.tex[1] = t1, sWant.tex[2] = t2;
-    sWant.samp[0] = s0 & 15, sWant.samp[1] = s1 & 15, sWant.samp[2] = s2 & 15;
-    sDirty |= D_TEX;
+    const uint32_t t[3] = {t0, t1, t2};
+    const int sa[3] = {s0 & 15, s1 & 15, s2 & 15};
+    int k;
+    for (k = 0; k < 3; k++) {
+        /* (a render target read as a texture: always sent, its image can move to MEM1) */
+        if (sWant.tex[k] != t[k] || sWant.samp[k] != sa[k] || (t[k] & 0xF0000000u) == 0x40000000u || memo_mode() == 0) {
+            sWant.tex[k] = t[k];
+            sWant.samp[k] = sa[k];
+            sDirty |= D_TEX0 << k;
+        }
+    }
 }
 
 void gx2rt_params(uint32_t slot)
 {
-    sWant.params = slot;
-    sWant.haveParams = 1;
-    sDirty |= D_PARAMS;
+    if (sWant.params != slot || !sWant.haveParams || memo_mode() == 0) {
+        sWant.params = slot;
+        sWant.haveParams = 1;
+        sDirty |= D_PARAMS;
+    }
 }
 
 void gx2rt_uniform(uint32_t slot)
 {
-    sWant.uni = slot;
-    sWant.haveUni = 1;
-    sDirty |= D_UNI;
+    if (sWant.uni != slot || !sWant.haveUni || memo_mode() == 0) {
+        sWant.uni = slot;
+        sWant.haveUni = 1;
+        sDirty |= D_UNI;
+    }
 }
 
 int gx2rt_test_noblend; /* (BT4_GPU_2D=256, test only: no blending, one target written) */
@@ -1259,25 +1513,56 @@ static void apply(void)
         if (h < 0 || y >= sTgH) { y = 0, h = 0; }
         GX2SetScissor((uint32_t)x, (uint32_t)y, (uint32_t)w, (uint32_t)h);
     }
-    if (sDirty & D_TEX) {
+    {
+        const uint8_t *params = p->pLoc >= 0 && sWant.haveParams && sStream[GX2RT_S_PARAMS] != NULL
+                                    ? sStream[GX2RT_S_PARAMS] + sWant.params * GX2RT_PARAM_STRIDE : NULL;
+        const uint8_t *uni = p->uLoc >= 0 && sWant.haveUni && sStream[GX2RT_S_U] != NULL
+                                 ? sStream[GX2RT_S_U] + sWant.uni * GX2RT_U_STRIDE : NULL;
         int k;
+        if (memo_mode() == 2) { /* (before anything is sent: is what is left out what was sent last?) */
+            static unsigned checked, bad;
+            for (k = 0; k < 3; k++) {
+                if (p->samp[k] >= 0 && !(sDirty & (D_TEX0 << k))) {
+                    GX2Texture *t = texture_of(sWant.tex[k]);
+                    bad += sSent.tex[k] != t || sSent.image[k] != t->surface.image || sSent.samp[k] != &sSamp[sWant.samp[k]];
+                }
+            }
+            bad += params != NULL && !(sDirty & D_PARAMS) && sSent.params != params;
+            bad += uni != NULL && !(sDirty & D_UNI) && sSent.uni != uni;
+            if ((++checked & 0x3FFF) == 0) {
+                printf("gx2 state memo: %u draws checked, %u differed\n", checked, bad);
+            }
+        }
         for (k = 0; k < 3; k++) {
-            if (p->samp[k] >= 0) {
+            if ((sDirty & (D_TEX0 << k)) && p->samp[k] >= 0) {
+                GX2Texture *t = texture_of(sWant.tex[k]);
                 if (sWant.tex[k] >= 1 && sWant.tex[k] <= GX2RT_MAX_TEX) {
                     sTexFrame[sWant.tex[k]] = sCurFrame;
                 }
-                GX2SetPixelTexture(texture_of(sWant.tex[k]), (uint32_t)p->samp[k]);
+                GX2SetPixelTexture(t, (uint32_t)p->samp[k]);
                 GX2SetPixelSampler(&sSamp[sWant.samp[k]], (uint32_t)p->samp[k]);
+                sSent.tex[k] = t, sSent.image[k] = t->surface.image, sSent.samp[k] = &sSamp[sWant.samp[k]];
             }
         }
-    }
-    if ((sDirty & D_PARAMS) && p->pLoc >= 0 && sWant.haveParams && sStream[GX2RT_S_PARAMS] != NULL) {
-        GX2SetPixelUniformBlock((uint32_t)p->pLoc, (uint32_t)p->pSize, sStream[GX2RT_S_PARAMS] + sWant.params * GX2RT_PARAM_STRIDE);
-    }
-    if ((sDirty & D_UNI) && p->uLoc >= 0 && sWant.haveUni && sStream[GX2RT_S_U] != NULL) {
-        GX2SetVertexUniformBlock((uint32_t)p->uLoc, (uint32_t)p->uSize, sStream[GX2RT_S_U] + sWant.uni * GX2RT_U_STRIDE);
+        if ((sDirty & D_PARAMS) && params != NULL) {
+            GX2SetPixelUniformBlock((uint32_t)p->pLoc, (uint32_t)p->pSize, params);
+            sSent.params = params;
+        }
+        if ((sDirty & D_UNI) && uni != NULL) {
+            GX2SetVertexUniformBlock((uint32_t)p->uLoc, (uint32_t)p->uSize, uni);
+            sSent.uni = uni;
+        }
     }
     sDirty = 0;
+}
+
+/* (wiiu_main.c's flight recorder: the draw being sent) */
+void gx2rt_state_print(void)
+{
+    printf("BT4 FR gx2: picture %u, step %s, target %d, draw %u, program %d, blend %08X, textures %u %u %u, scissor %d %d %d %d, %u draws so far\n",
+           (unsigned)sCurFrame, (const char *)gx2rt_where, sCur, (unsigned)sWant.params, sWant.prog, (unsigned)sWant.bkey,
+           (unsigned)sWant.tex[0], (unsigned)sWant.tex[1], (unsigned)sWant.tex[2], sWant.sc[0], sWant.sc[1], sWant.sc[2], sWant.sc[3],
+           (unsigned)gx2rt_draws);
 }
 
 void gx2rt_stencil_clear(void)
@@ -1434,13 +1719,14 @@ int gx2rt_fb_upload(int k, const void *rgba)
     if (sFb[k].surface.image == NULL && !linear_texture(&sFb[k], 1024, 1024)) {
         return 0;
     }
+    gpu_wait(); /* (one copy: the picture in flight may read it) */
     linear_fill(&sFb[k], 1024, 1024, rgba);
     return 1;
 }
 
 /* present.frag's Params: vec4 (uv scale x, y, 0, 0), little-endian. One 256-byte slot per use in a frame (frame
-   buffer blits, then the present): a slot is not written again before gx2rt_frame_begin has waited for the GPU,
-   which reads it when it reaches the draw, not when the draw is recorded. */
+   buffer blits, then the present): each of two pictures in turn has its own slots (sTurn): the GPU
+   reads one when it reaches the draw, not when the draw is recorded. */
 /* (PRESENT_SLOTS, sPresentBase, sPresentU, sPresentNext: at the top) */
 
 static void present_params(float sx, float sy)
@@ -1450,7 +1736,7 @@ static void present_params(float sx, float sy)
         GX2DrawDone(); /* (more uses in one frame than slots: the GPU must be done with them) */
         sPresentNext = 0;
     }
-    sPresentU = sPresentBase + 256 * sPresentNext++;
+    sPresentU = sPresentBase + 256 * (sTurn * PRESENT_SLOTS + (uint32_t)sPresentNext++);
     u = (uint32_t *)sPresentU;
     u[0] = le32f(sx), u[1] = le32f(sy), u[2] = 0, u[3] = 0;
     GX2Invalidate((GX2InvalidateMode)(GX2_INVALIDATE_MODE_CPU | GX2_INVALIDATE_MODE_UNIFORM_BLOCK), sPresentU, 256);
@@ -1531,6 +1817,7 @@ static void present_to(GX2ColorBuffer *cb, const GX2Texture *pic, int aspectMill
     GX2SetPixelSampler(&sSamp[7], (uint32_t)p->samp[0]); /* linear, clamped */
     GX2SetPixelUniformBlock((uint32_t)p->pLoc, (uint32_t)p->pSize, sPresentU);
     GX2DrawEx(GX2_PRIMITIVE_MODE_TRIANGLES, 3, 0, 1);
+    gx2rt_mark(18);
     if (sOverlayWant) {
         overlay_on(cb, (sw - w) / 2, (sh - h) / 2, w, h);
     }
@@ -1558,10 +1845,6 @@ void gx2rt_perf_take(uint32_t *presents, uint32_t *maxGapUs)
 static int sTvOn; /* GX2SetTVEnable done (again after the foreground comes back) */
 static volatile int sProcParked;
 static volatile int sParked;
-int gx2rt_proc_parked(void)
-{
-    return sProcParked || sParked;
-}
 
 /* GX2 on the main core (BT3_GS_THREAD=0): WHBGfx's callbacks run on the main thread, inside WHBProcIsRunning,
    while the game thread may be drawing. A release callback of ours, registered before and after WHBGfx's
@@ -1579,6 +1862,14 @@ static volatile int sInProc, sDrained, sIdle;
 void Port_RenderIdle(int idle)
 {
     sIdle = idle;
+}
+
+/* Stopped for an exit or HOME? Waiting for a list with the stop asked for and the GPU made idle counts too: a list that comes
+   after stops at its first GX2 call (PARK_NOW). While the game loads it sends none: an exit then waited 2 s for nothing,
+   and the program's end (gs_core.c render_stop) for the render thread, which stopped on its way out: the console hung. */
+int gx2rt_proc_parked(void)
+{
+    return sProcParked || sParked || (sParkReq && sDrained && sIdle);
 }
 
 /* the GPU's work sent so far finished, waited for at most `ms` (no GX2 call: from a callback on this core too) */
@@ -1752,7 +2043,7 @@ void gx2rt_present(int target, int pageAspectMilli)
         target_done(target);
     }
     present_params(512.0f / (float)1024, 448.0f / (float)1024); /* the GS picture: the target's top-left 512 x 448 */
-    WHERE("present: WHBGfxBeginRender");
+    WHERE_FR("present: WHBGfxBeginRender");
     OSTime tp0 = OSGetTime();
     {   /* BT4_FLIP_AHEAD (on unless =0): WHBGfxBeginRender waits until the last picture handed over has been
            flipped onto the screen (up to a vertical blank: 1.7-4.6 ms of every picture of the render thread in a
@@ -1784,17 +2075,24 @@ void gx2rt_present(int target, int pageAspectMilli)
         present_to(WHBGfxGetTVColourBuffer(), &sTgt[target].colTex, pageAspectMilli);
     }
     WHBGfxFinishRenderTV();
+    gx2rt_mark(14);
     WHBGfxBeginRenderDRC();
     if (have) {
         present_to(WHBGfxGetDRCColourBuffer(), &sTgt[target].colTex, pageAspectMilli);
     }
     WHBGfxFinishRenderDRC();
-    WHERE("present: swap");
+    gx2rt_mark(15);
+    WHERE_FR("present: swap");
     /* WHBGfxFinishRender without its GX2DrawDone (see the top of this file) */
     {
         OSTime t0 = OSGetTime();
         sGsPresUs += (uint32_t)OSTicksToMicroseconds(t0 - tp0);
+        ga_note();
+        GX2Flush(); /* (the draws' own time stamp: the swap after it is not waited for, gx2rt_frame_retire) */
+        sStamp[1] = sStamp[0];
+        sStamp[0] = GX2GetLastSubmittedTimeStamp();
         GX2SwapScanBuffers();
+        gx2rt_mark(16);
         GX2Flush();
         sGsSwapUs += (uint32_t)OSTicksToMicroseconds(OSGetTime() - t0);
         if (sGsLast != 0) {
@@ -1812,6 +2110,7 @@ void gx2rt_present(int target, int pageAspectMilli)
         }
     }
     sInFlight = 1;
+    sRecording = 0;
     {   /* BT4_GPU_TIME=1 (test only: serializes the GPU with the render thread): the GPU's time from the present's
            flush until it is done, for the picture just handed over (the time the frame's draws had queued before the
            flush is not counted), with BT4_GPU_STATS's line */
@@ -1838,7 +2137,7 @@ void gx2rt_present(int target, int pageAspectMilli)
         GX2SetDRCEnable(TRUE);
         sTvOn = 1;
     }
-    WHERE("present: done");
+    WHERE_FR("present: done");
     sCur = -1;
     sDirty = D_ALL;
     restore();
@@ -1989,7 +2288,7 @@ int gx2rt_init(const char *dir)
         return 0;
     }
     samplers_init();
-    if (!linear_texture(&sWhite, 1, 1) || (sPresentBase = gpu_alloc(GX2_UNIFORM_BLOCK_ALIGNMENT, 256 * PRESENT_SLOTS)) == NULL) {
+    if (!linear_texture(&sWhite, 1, 1) || (sPresentBase = gpu_alloc(GX2_UNIFORM_BLOCK_ALIGNMENT, 2 * 256 * PRESENT_SLOTS)) == NULL) {
         return 0;
     }
     linear_fill(&sWhite, 1, 1, &white);

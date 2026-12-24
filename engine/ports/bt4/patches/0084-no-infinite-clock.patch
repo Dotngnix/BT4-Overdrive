@@ -1,0 +1,17 @@
+WiiU-PORT-LAB: A fight without a time limit shows no clock (the original HUD's; the modern one's is in wiiu/hud_modern.inc).
+
+--- a/src/battle/hud_e_c.c
++++ b/src/battle/hud_e_c.c
+@@ -159,6 +159,12 @@
+     u32 i;
+ 
+     for (i = 0; i < node->sprCount; i++) {
++#ifdef PORT
++        /* WiiU-PORT-LAB: no time limit (the "infinite" picture): no clock, neither its frame nor its digits */
++        if (gHudTimer->isClock && gHudTimer->value < 0 && i <= 3) {
++            continue;
++        }
++#endif
+         HudSprite_Draw(node->sprList[i], gHudTimer->res, 0);
+     }
+ }

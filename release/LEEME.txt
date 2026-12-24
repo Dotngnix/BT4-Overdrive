@@ -37,6 +37,13 @@ INSTALACION
 Truco: tambien puedes arrastrar la ISO encima del instalador.
 
 
+SI YA TENIAS LA VERSION 1.0
+---------------------------
+No hace falta repetir todo: copia la carpeta "files" de este
+paquete sobre la raiz de la SD y acepta reemplazar. Tus partidas
+y los datos del juego no se tocan.
+
+
 LA TARJETA QUEDA ASI
 --------------------
    SD:/wiiu/apps/bt4/bt4_wiiu.wuhb      <- el juego
@@ -47,7 +54,8 @@ LA TARJETA QUEDA ASI
 
 CONTROLES
 ---------
-- Se juega con el GamePad de Wii U.
+- Se juega con el GamePad de Wii U. Los avisos del juego muestran
+  sus botones. En los menus: B acepta y X vuelve.
 - Boton HOME: abre el menu HOME de la consola; desde ahi vuelves
   al juego o lo cierras.
 
@@ -69,9 +77,9 @@ SI ALGO NO FUNCIONA
 
 A TENER EN CUENTA
 -----------------
-- Las peleas van a unas 28 imagenes por segundo en las mas
-  pesadas; algunos escenarios grandes van mas lentos. Los menus
-  pueden ir mas lentos. Se sigue mejorando.
+- Las peleas del modo historia van a unas 29 imagenes por
+  segundo de media; Tag Team (2 contra 2) y algunos escenarios
+  grandes van mas lentos. Se sigue mejorando.
 - Los archivos que genera el instalador salen de TU disco: son
   solo para tu uso personal. No los compartas.
 

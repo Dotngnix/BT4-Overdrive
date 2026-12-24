@@ -1,0 +1,225 @@
+WiiU-PORT-LAB: Letters drawn nine times join the draw before them; the chain cache keeps chains of up to 1024 batches
+BT4_TEXT_RUN (on unless 0; checked by BT4_TRI_RUN=2): a shared-font glyph's outline copies take the sheet coordinates of the first.
+CC_EV_MAX 64 -> 1024: a stage's big pieces (1,300 to 5,300 quadwords) were walked in every list in story script 36.
+
+--- a/port/src/gs/gs_vu1.c
++++ b/port/src/gs/gs_vu1.c
+@@ -183,7 +183,7 @@
+ extern float *Port_VuPool(uint32_t *verts) __attribute__((weak));
+ extern void Port_VuPoolDirty(uint32_t first, uint32_t n) __attribute__((weak));
+ extern void Port_CopyFresh(void *dst, const void *src, uint32_t n) __attribute__((weak));
+-#define CC_EV_MAX 64
++#define CC_EV_MAX 1024 /* (at 64 the big pieces of a stage, 1,300 to 5,300 quadwords, were walked in every list: story script 36) */
+ #define CC_HDR_MAX 5
+ typedef struct { uint8_t hdr; uint8_t same; uint16_t count; int32_t pool; /* same: the header of the event before, the count apart */ uint8_t data[CC_HDR_MAX * 16]; } CcEv;
+ static CcEv sCcEv[CC_EV_MAX];
+@@ -206,7 +206,7 @@
+     if (sPool == NULL) {
+         sPool = Port_VuPool != NULL ? Port_VuPool(&sPoolCap) : NULL;
+         if (sPool == NULL) {
+-            sCcBad = 1;
++            sCcBad |= sCcRec;
+             return;
+         }
+     }
+@@ -1018,11 +1018,11 @@
+     if (sCcRec) { /* (a recorded chain: each MSCNT one event, from the shader versions; anything else spoils it) */
+         sCcGot = 0;
+         if (addr >= 0) {
+-            sCcBad = 1;
++            sCcBad |= sCcRec;
+         }
+         call_inner2(addr);
+         if (!sCcGot) {
+-            sCcBad = 1;
++            sCcBad |= sCcRec;
+         }
+         gVuPoolBase = -1;
+         return;
+--- a/port/src/gs/gs_draw.c
++++ b/port/src/gs/gs_draw.c
+@@ -2681,7 +2681,14 @@
+     uint32_t vramGen, draws, verts;
+     uint64_t r[11];
+     float us, vs, zmax, ku, kv; /* ku, kv: 1 / (16 * the texture's size), a power of two: exact */
++    /* a letter (BT4_TEXT_RUN, on unless =0; checked with BT4_TRI_RUN=2; a sheet made again between two of the nine leaves the rest on the one
++       before, which has the same letter: once a run on the console): a shared-font glyph is drawn nine times, eight of
++       them its outline, with nothing but the place and the colour changed. text: 1 such a run; the glyph's corners in its
++       sheet (from the first one's coordinates), what it stands out of its box, and the narrowing about the middle */
++    int text, anchor, scope, hudScope, wide;
++    float u0, v0, u1, v1, top, bottom;
+ } sTriRun;
++static struct { int ok, wide; float top, bottom; } sGlyph; /* (gsgpu_draw: the piece being drawn is a glyph, for tri_run_begin) */
+ static inline uint64_t tri_run_diff(int ctx) {
+     const uint64_t *r = sTriRun.r;
+     return (r[0] ^ gGs.prim) | (r[1] ^ gGs.tex0[ctx]) | (r[2] ^ gGs.tex1[ctx]) | (r[3] ^ gGs.clamp[ctx]) |
+@@ -3015,8 +3022,41 @@
+     return sTriRun.valid && sTriRun.type == type && sTriRun.ctx == ctx && sTriRun.draws == gsDrawCount && sTriRun.verts == gsVertCount &&
+            sTriRun.vramGen == gGsVramGen && sTriRun.frame == gGsFrame && tri_run_diff(ctx) == 0 &&
+            sTriRun.toon == sToonWanted && sTriRun.glow == sInGlowChain &&
+-           sTriRun.fx == (gsFxOff ^ (unsigned)gsSharpBlur << 31) && gsAnchor == 0 && !gPortMenuMode &&
+-           !sPresentationHudScope && !sHudScope && !sHudPlacement && gsVertCount + 6 <= MAX_VERTS && gsDrawCount < MAX_DRAWS;
++           sTriRun.fx == (gsFxOff ^ (unsigned)gsSharpBlur << 31) && !gPortMenuMode && !sHudPlacement &&
++           (sTriRun.text ? gsAnchor == sTriRun.anchor && sPresentationHudScope == sTriRun.scope && sHudScope == sTriRun.hudScope && !sWholeFrame :
++                           gsAnchor == 0 && !sPresentationHudScope && !sHudScope) &&
++           gsVertCount + 6 <= MAX_VERTS && gsDrawCount < MAX_DRAWS;
++}
++/* (the same letter again, not one as wide as the wide-picture rule leaves alone) */
++static int text_run_ok(const GsVertex *v) {
++    return v[0].u == sTriRun.u0 && v[0].v == sTriRun.v0 && v[1].u == sTriRun.u1 && v[1].v == sTriRun.v1 && v[1].x > v[0].x && v[1].x - v[0].x < 200.0f;
++}
++static unsigned gTextRuns;
++static void text_run_add(const GsVertex *v) { /* as gsgpu_draw's glyph: the sheet's coordinates are those of the one before */
++    const GsVertex *a = &v[0], *b = &v[1];
++    GsDraw *last = &gsDraws[gsDrawCount - 1];
++    float originalHeight = (b->v - a->v) / 16.0f, yScale = (b->y - a->y) / originalHeight;
++    float y0 = a->y - sTriRun.top * yScale, y1 = b->y + sTriRun.bottom * yScale, x0 = a->x, x1 = b->x;
++    const Vtx *o;
++    if (sTriRun.wide) {
++        float narrow = Port_MenuWideScaleX(Port_AspectMilli());
++        x0 = Port_MenuWideTransformX(x0, 256.0f, narrow);
++        x1 = Port_MenuWideTransformX(x1, 256.0f, narrow);
++    }
++    if (Port_ClaimFresh != NULL) {
++        Port_ClaimFresh(&gsVerts[gsVertCount], 6 * sizeof(Vtx));
++    }
++    o = &gsVerts[gsVertCount - 6];
++    put(b, x0, y0, o[0].s, o[0].t, 1.0f, b->r, b->g, b->b, b->a, sTriRun.zmax);
++    put(b, x1, y0, o[1].s, o[1].t, 1.0f, b->r, b->g, b->b, b->a, sTriRun.zmax);
++    put(b, x0, y1, o[2].s, o[2].t, 1.0f, b->r, b->g, b->b, b->a, sTriRun.zmax);
++    put(b, x1, y0, o[3].s, o[3].t, 1.0f, b->r, b->g, b->b, b->a, sTriRun.zmax);
++    put(b, x1, y1, o[4].s, o[4].t, 1.0f, b->r, b->g, b->b, b->a, sTriRun.zmax);
++    put(b, x0, y1, o[5].s, o[5].t, 1.0f, b->r, b->g, b->b, b->a, sTriRun.zmax);
++    last->count += 6;
++    gsTargets[last->target].draws++;
++    sTriRun.verts = gsVertCount;
++    gTextRuns++;
+ }
+ static void tri_run_why(int type, int ctx) { /* (BT4_TRI_RUN=2: what kept a primitive from joining, counted) */
+     static unsigned n[12], all;
+@@ -3087,18 +3127,26 @@
+     sTriRun.verts = gsVertCount;
+ }
+ /* (after a triangle done the long way: may the next one join it?) */
+-static void tri_run_begin(int type, int ctx, const GsDraw *d, float us, float vs, float zmax) {
++static void tri_run_begin(int type, int ctx, const GsVertex *v, const GsDraw *d, float us, float vs, float zmax) {
+     const ModsLook *lk = Mods_Look();
+     uint32_t fbp = (uint32_t)(gGs.frame[ctx] & 0x1FF);
+-    if (d->tex_is_target) { /* (not the glow chain's tinting page and the pass that adds a buffer to the picture: by strength) */
++    static int textOn = -1;
++    int text;
++    if (textOn < 0) {
++        textOn = getenv("BT4_TEXT_RUN") == NULL || atoi(getenv("BT4_TEXT_RUN")) != 0;
++    }
++    text = textOn && sGlyph.ok && type == 6 && !sWholeFrame && (gsAnchor == 0 || gsAnchor == 3 || gsAnchor == 8);
++    if (text) {
++    } else if (d->tex_is_target) { /* (not the glow chain's tinting page and the pass that adds a buffer to the picture: by strength) */
+         if (sWholeFrame || (type == 6 && (fbp == 0x170 || (fbp == (uint32_t)gGsMainFbp && (gGs.alpha[ctx] & 0xFF) == 0x68)))) {
+             return;
+         }
+     } else if (type == 6 || ((gGs.prim >> 8) & 1)) { /* 2D art: its rectangle and place are worked out from each piece */
+         return;
+     }
+-    if ((gGs.prim & PORT_PRIM_METADATA) || d->wall || d->misc[1] != 0.0f || d->hud || d->count != (type == 6 ? 6 : 3) || gsAnchor != 0 || gPortMenuMode || sPresentationHudScope || sHudScope || sHudPlacement ||
+-        (((gGs.prim >> 4) & 1) && ((gGs.tex0[ctx] >> 20) & 0x3F) == TBO_PSM) || (sLast != NULL && sLast->tex == d->tex && sLast->battleText) ||
++    if ((gGs.prim & PORT_PRIM_METADATA) || d->wall || d->misc[1] != 0.0f || d->count != (type == 6 ? 6 : 3) || gPortMenuMode || sHudPlacement ||
++        (!text && (d->hud || gsAnchor != 0 || sPresentationHudScope || sHudScope)) ||
++        (((gGs.prim >> 4) & 1) && ((gGs.tex0[ctx] >> 20) & 0x3F) == TBO_PSM) || (!text && sLast != NULL && sLast->tex == d->tex && sLast->battleText) ||
+         lk->energy > 0 || lk->energy_light > 0 || lowres_now(d->target) || gsDrawCount == 0) {
+         return;
+     }
+@@ -3112,12 +3160,18 @@
+     sTriRun.ku = 1.0f / (16.0f * (float)(1u << ((gGs.tex0[ctx] >> 26) & 15)));
+     sTriRun.kv = 1.0f / (16.0f * (float)(1u << ((gGs.tex0[ctx] >> 30) & 15)));
+     sTriRun.type = type;
++    sTriRun.text = text;
++    if (text) {
++        sTriRun.anchor = gsAnchor; sTriRun.scope = sPresentationHudScope; sTriRun.hudScope = sHudScope;
++        sTriRun.wide = sGlyph.wide; sTriRun.top = sGlyph.top; sTriRun.bottom = sGlyph.bottom;
++        sTriRun.u0 = v[0].u; sTriRun.v0 = v[0].v; sTriRun.u1 = v[1].u; sTriRun.v1 = v[1].v;
++    }
+     sTriRun.valid = 1;
+ }
+ static void gsgpu_draw(int type, int ctx, const GsVertex *v);
+ void GsGpu_Draw(int type, int ctx, const GsVertex *v) {
+     int mode = tri_run_mode();
+-    if ((type != 3 && type != 6) || mode == 0 || GS_NO_PICTURE || !tri_run_ok(type, ctx)) {
++    if ((type != 3 && type != 6) || mode == 0 || GS_NO_PICTURE || !tri_run_ok(type, ctx) || (sTriRun.text && !text_run_ok(v))) {
+         if (mode == 2) { tri_run_why(type, ctx); }
+         gsgpu_draw(type, ctx, v);
+         return;
+@@ -3131,7 +3185,7 @@
+         uint32_t nv = type == 6 ? 6 : 3;
+         float zm;
+         uint32_t targetDraws;
+-        tri_run_add(type, v);
++        if (sTriRun.text) { text_run_add(v); } else { tri_run_add(type, v); }
+         want = gsDraws[nd - 1];
+         memcpy(w, &gsVerts[at], nv * sizeof(Vtx));
+         zm = gsZMax;
+@@ -3143,13 +3197,25 @@
+         checked++;
+         if (gsDrawCount != nd || gsVertCount != at + nv || memcmp(w, &gsVerts[at], nv * sizeof(Vtx)) != 0 || zm != gsZMax ||
+             targetDraws != gsTargets[target].draws || memcmp(&want, &gsDraws[nd - 1], sizeof want) != 0) {
+-            bad++;
++            if (bad++ < 8) {
++                int i;
++                fprintf(stderr, "triangle runs: type %d text %d differs: draws %u %u, vertices %u %u, targets' %u %u, depth %g %g, record %d\n", type, sTriRun.text, nd, gsDrawCount, at + nv, gsVertCount,
++                        targetDraws, gsTargets[target].draws, zm, gsZMax, memcmp(&want, &gsDraws[nd - 1], sizeof want));
++                for (i = 0; i < (int)nv; i++) {
++                    const Vtx *o = &gsVerts[at + i];
++                    fprintf(stderr, " %.9g %.9g %.9g %.9g %.9g %02X%02X | %.9g %.9g %.9g %.9g %.9g %02X%02X\n", w[i].x, w[i].y, w[i].z, w[i].s, w[i].t, w[i].r, w[i].a, o->x, o->y, o->z, o->s, o->t, o->r, o->a);
++                }
++            }
+         }
+         if ((checked & 0x3FFF) == 0) {
+-            fprintf(stderr, "triangle runs: %u joined checked, %u differed; %u the long way\n", checked, bad, gTriRunLong);
++            fprintf(stderr, "triangle runs: %u joined checked (%u letters), %u differed; %u the long way\n", checked, gTextRuns, bad, gTriRunLong);
+         }
+         return;
+     }
++    if (sTriRun.text) {
++        text_run_add(v);
++        return;
++    }
+     tri_run_add(type, v);
+ }
+ static void gsgpu_draw(int type, int ctx, const GsVertex *v) {
+@@ -3172,6 +3238,7 @@
+         tex2d_on = !(getenv("BT3_TEX_2D") != NULL && atoi(getenv("BT3_TEX_2D")) == 0);
+     }
+ 
++    sGlyph.ok = sGlyph.wide = 0;
+     if (gsVertCount + 6 > MAX_VERTS || gsDrawCount == MAX_DRAWS) {
+         return;
+     }
+@@ -3292,6 +3359,9 @@
+                 float yScale = (v[1].y-v[0].y)/originalHeight;
+                 float y0 = v[0].y - rect[4]*yScale, y1 = v[1].y + rect[5]*yScale;
+                 int k;
++                sGlyph.ok = v[1].x > v[0].x && v[1].x - v[0].x < 200.0f;
++                sGlyph.top = rect[4];
++                sGlyph.bottom = rect[5];
+                 /* The extra space changes only the drawn quad. Font_DrawGlyph still returns the original
+                    advance, so wrapping, alignment and the following character's position are unchanged. */
+                 for (k = 0; k < 6; k++) {
+@@ -3517,6 +3587,10 @@
+                Sprites as wide as the screen (flashes, speed lines) are left alone. */
+             pivot = 256.0f;
+         }
++        if (sGlyph.ok) { /* (a letter narrowed about another point is not run on) */
++            sGlyph.wide = 1;
++            sGlyph.ok = pivot == 256.0f;
++        }
+         if (pivot >= 0.0f) {
+             float narrow = Port_MenuWideScaleX(Port_AspectMilli()); /* 3/4 at 16:9; centered 4:3 menu composition */
+             for (k = d.first; k < gsVertCount; k++) {
+@@ -3585,7 +3659,7 @@
+     draw_push(&d);
+     }
+     if ((type == 3 || type == 6) && tri_run_mode() != 0) {
+-        tri_run_begin(type, ctx, &d, us, vs, zmax);
++        tri_run_begin(type, ctx, v, &d, us, vs, zmax);
+     }
+ }
+ 

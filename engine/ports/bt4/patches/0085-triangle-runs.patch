@@ -1,0 +1,361 @@
+WiiU-PORT-LAB: Story fights: triangles and sprites with the state of the one before join its draw without working it out again (BT4_TRI_RUN), depth without a division, seam look-up without a locked 64-bit read, packed GIF data in one loop.
+
+--- a/port/src/gs/gs_draw.c
++++ b/port/src/gs/gs_draw.c
+@@ -2537,8 +2537,31 @@
+     return on;
+ }
+ 
++/* WiiU-PORT-LAB: BT4_TRI_RUN (on unless =0): the triangles of a fight's effects. Each one worked the whole draw state
++   out again (draw_state_full: with the texture's look-up 15 % of the render thread in the story fights) only to be
++   joined to the draw before it. Remembered here after such a triangle: the registers its state came from, and where
++   the draw and vertex lists stood. The next one with the same registers, nothing recorded, uploaded or marked in
++   between, only adds its vertices to that draw (tri_run_add). Only plain 3D triangles (STQ coordinates), and the
++   triangles and sprites that read a work buffer (a mesh of ~1470 triangles over the whole picture in the story
++   fights); no HUD, menu, marker, wall, destination alpha test, look mod or PS2-resolution target.
++   =2: each is done the long way too and compared, differences counted in the log. */
++static struct {
++    int valid, type, ctx, toon, glow;
++    unsigned frame, fx;
++    uint32_t vramGen, draws, verts;
++    uint64_t r[11];
++    float us, vs, zmax, ku, kv; /* ku, kv: 1 / (16 * the texture's size), a power of two: exact */
++} sTriRun;
++static inline uint64_t tri_run_diff(int ctx) {
++    const uint64_t *r = sTriRun.r;
++    return (r[0] ^ gGs.prim) | (r[1] ^ gGs.tex0[ctx]) | (r[2] ^ gGs.tex1[ctx]) | (r[3] ^ gGs.clamp[ctx]) |
++           (r[4] ^ gGs.scissor[ctx]) | (r[5] ^ gGs.alpha[ctx]) | (r[6] ^ gGs.test[ctx]) | (r[7] ^ gGs.frame[ctx]) |
++           (r[8] ^ gGs.zbuf[ctx]) | (r[9] ^ gGs.fba[ctx]) | (r[10] ^ gGs.texa);
++}
++
+ static int draw_state(int ctx, int topo, int sprite, int vu, GsDraw *d, float *us, float *vs) {
+     static int mode = -1;
++    sTriRun.valid = 0; /* (any other draw ends the run; GsGpu_Draw begins it again) */
+     gRsDsCalls++;
+     uint64_t r[11], diff;
+     DsMemo *m;
+@@ -2607,7 +2630,7 @@
+ 
+ #define GS_Z_LEAD 2.0 /* depth steps: see put() */
+ /* BT3_DEPTH_FRAC=1: depth as before the whole-number rule (fractions kept, nothing rounded), to compare. */
+-static int depth_frac(void) {
++static inline int depth_frac(void) {
+     static int v = -1;
+     if (v < 0) { v = getenv("BT3_DEPTH_FRAC") != NULL; }
+     return v;
+@@ -2615,7 +2638,23 @@
+ 
+ float gsZMax = 16777215.0f; /* the depth buffer's largest value, as the frame's draws had it (the fragment shader rounds with it) */
+ 
+-static void put(const GsVertex *v, float x, float y, float s, float t, float q, uint8_t r, uint8_t g, uint8_t b, uint8_t a, float zmax) {
++/* WiiU-PORT-LAB: the depth without the division (some 30 cycles a vertex on the Wii U) for the 24 and 16-bit depth
++   buffers: times 1 / zmax gives the same float for every whole depth up to 2^24, with and without the lead (all of
++   them tried on a PC: 0 of 2 x 33554432 differ). Anything else: the division as before. */
++static inline __attribute__((always_inline)) float depth_of(uint32_t vz, float zmax) {
++    static float lastMax;
++    static double inv;
++    if (vz <= 0xFFFFFF && !depth_frac() && (zmax == 16777215.0f || zmax == 65535.0f)) {
++        if (zmax != lastMax) {
++            lastMax = zmax;
++            inv = 1.0 / (double)zmax;
++        }
++        /* (vz + GS_Z_LEAD < zmax, in whole numbers: vz fits 24 bits) */
++        return (float)(((double)(int32_t)vz + (vz + 2u < (uint32_t)(int32_t)zmax ? 0.5 + GS_Z_LEAD : 0.5)) * inv);
++    }
++    return (float)(((double)vz + (depth_frac() ? 0.0 : 0.5 + ((double)vz + GS_Z_LEAD < (double)zmax ? GS_Z_LEAD : 0.0))) / zmax);
++}
++static inline __attribute__((always_inline)) void put(const GsVertex *v, float x, float y, float s, float t, float q, uint8_t r, uint8_t g, uint8_t b, uint8_t a, float zmax) {
+     Vtx *o = &gsVerts[gsVertCount++];
+     o->x = x;
+     o->y = y;
+@@ -2626,7 +2665,7 @@
+        this pixel and not that one, differently every picture while the camera moves: found by the user as the
+        fall blinking sideways in motion (the part it had been missing came and went). With the lead the fall
+        wins wherever the two are within those steps. (Not past the nearest depth there is.) */
+-    o->z = (float)(((double)v->z + (depth_frac() ? 0.0 : 0.5 + ((double)v->z + GS_Z_LEAD < (double)zmax ? GS_Z_LEAD : 0.0))) / zmax);
++    o->z = depth_of(v->z, zmax);
+     gsZMax = depth_frac() ? 0.0f : zmax;
+     o->r = r; o->g = g; o->b = b; o->a = a;
+     o->s = s; o->t = t; o->q = q;
+@@ -2819,7 +2858,153 @@
+ static int sHudScope;
+ static int sHudPlacement;
+ extern int Mods_HudHidden(void);
++static unsigned gTriRunLong; /* (BT4_TRI_RUN=2: triangles done the long way) */
++static int tri_run_mode(void) {
++    static int mode = -1;
++    if (mode < 0) {
++        mode = getenv("BT4_TRI_RUN") != NULL ? atoi(getenv("BT4_TRI_RUN")) : 1;
++    }
++    return mode;
++}
++static int tri_run_ok(int type, int ctx) {
++    return sTriRun.valid && sTriRun.type == type && sTriRun.ctx == ctx && sTriRun.draws == gsDrawCount && sTriRun.verts == gsVertCount &&
++           sTriRun.vramGen == gGsVramGen && sTriRun.frame == gGsFrame && tri_run_diff(ctx) == 0 &&
++           sTriRun.toon == sToonWanted && sTriRun.glow == sInGlowChain &&
++           sTriRun.fx == (gsFxOff ^ (unsigned)gsSharpBlur << 31) && gsAnchor == 0 && !gPortMenuMode &&
++           !sPresentationHudScope && !sHudScope && !sHudPlacement && gsVertCount + 6 <= MAX_VERTS && gsDrawCount < MAX_DRAWS;
++}
++static void tri_run_why(int type, int ctx) { /* (BT4_TRI_RUN=2: what kept a primitive from joining, counted) */
++    static unsigned n[12], all;
++    static const char *const name[12] = {"not a triangle", "2D triangle", "HUD or menu", "no run", "other draw", "upload", "prim", "tex0",
++        "alpha/test", "frame/zbuf", "other registers", "other"};
++    int k;
++    if (type == 3) { gTriRunLong++; }
++    k = type != 3 ? 0 : (gGs.prim >> 8) & 1 ? 1 : gsAnchor != 0 || gPortMenuMode || sPresentationHudScope || sHudScope || sHudPlacement ? 2 :
++        !sTriRun.valid ? 3 : sTriRun.draws != gsDrawCount || sTriRun.verts != gsVertCount ? 4 : sTriRun.vramGen != gGsVramGen ? 5 :
++        sTriRun.r[0] != gGs.prim ? 6 : sTriRun.r[1] != gGs.tex0[ctx] ? 7 :
++        sTriRun.r[5] != gGs.alpha[ctx] || sTriRun.r[6] != gGs.test[ctx] ? 8 :
++        sTriRun.r[7] != gGs.frame[ctx] || sTriRun.r[8] != gGs.zbuf[ctx] ? 9 : tri_run_diff(ctx) != 0 ? 10 : 11;
++    n[k]++;
++    if (++all % 100000 == 0) {
++        fprintf(stderr, "triangle runs, the long way:");
++        for (k = 0; k < 12; k++) { fprintf(stderr, " %s %u,", name[k], n[k]); }
++        fprintf(stderr, "\n");
++    }
++}
++static void tri_run_add(int type, const GsVertex *v) {
++    GsDraw *last = &gsDraws[gsDrawCount - 1];
++    int gouraud = (gGs.prim >> 3) & 1, fst = (gGs.prim >> 8) & 1, i, n = type == 6 ? 2 : 3;
++    float s[3], t[3], q[3];
++    for (i = 0; i < n; i++) {
++        if (fst) {
++            s[i] = (float)v[i].u * sTriRun.ku * sTriRun.us;
++            t[i] = (float)v[i].v * sTriRun.kv * sTriRun.vs;
++            q[i] = 1.0f;
++        } else {
++            s[i] = v[i].s * sTriRun.us;
++            t[i] = v[i].t * sTriRun.vs;
++            q[i] = v[i].q != 0.0f ? v[i].q : 1.0f;
++        }
++    }
++    if (type == 6) { /* (as gsgpu_draw's sprite that reads a buffer, its half pixel included) */
++        const GsVertex *a = &v[0], *b = &v[1];
++        Vtx *o = &gsVerts[gsVertCount];
++        put(b, a->x, a->y, s[0], t[0], 1.0f, b->r, b->g, b->b, b->a, sTriRun.zmax);
++        put(b, b->x, a->y, s[1], t[0], 1.0f, b->r, b->g, b->b, b->a, sTriRun.zmax);
++        put(b, a->x, b->y, s[0], t[1], 1.0f, b->r, b->g, b->b, b->a, sTriRun.zmax);
++        put(b, b->x, a->y, s[1], t[0], 1.0f, b->r, b->g, b->b, b->a, sTriRun.zmax);
++        put(b, b->x, b->y, s[1], t[1], 1.0f, b->r, b->g, b->b, b->a, sTriRun.zmax);
++        put(b, a->x, b->y, s[0], t[1], 1.0f, b->r, b->g, b->b, b->a, sTriRun.zmax);
++        if (!fst) {
++            for (i = 0; i < 6; i++) {
++                o[i].s /= q[1];
++                o[i].t /= q[1];
++            }
++        }
++        if (b->x != a->x && b->y != a->y) {
++            float ds = 0.5f * (o[1].s - o[0].s) / (b->x - a->x), dt = 0.5f * (o[2].t - o[0].t) / (b->y - a->y);
++            for (i = 0; i < 6; i++) {
++                o[i].s -= ds;
++                o[i].t -= dt;
++            }
++        }
++    } else {
++        for (i = 0; i < 3; i++) {
++            const GsVertex *c = gouraud ? &v[i] : &v[2];
++            put(&v[i], v[i].x, v[i].y, s[i], t[i], q[i], c->r, c->g, c->b, c->a, sTriRun.zmax);
++        }
++    }
++    last->count += type == 6 ? 6 : 3;
++    gsTargets[last->target].draws++;
++    sTriRun.verts = gsVertCount;
++}
++/* (after a triangle done the long way: may the next one join it?) */
++static void tri_run_begin(int type, int ctx, const GsDraw *d, float us, float vs, float zmax) {
++    const ModsLook *lk = Mods_Look();
++    uint32_t fbp = (uint32_t)(gGs.frame[ctx] & 0x1FF);
++    if (d->tex_is_target) { /* (not the glow chain's tinting page and the pass that adds a buffer to the picture: by strength) */
++        if (sWholeFrame || (type == 6 && (fbp == 0x170 || (fbp == (uint32_t)gGsMainFbp && (gGs.alpha[ctx] & 0xFF) == 0x68)))) {
++            return;
++        }
++    } else if (type == 6 || ((gGs.prim >> 8) & 1)) { /* 2D art: its rectangle and place are worked out from each piece */
++        return;
++    }
++    if ((gGs.prim & PORT_PRIM_METADATA) || d->wall || d->misc[1] != 0.0f || d->hud || d->count != (type == 6 ? 6 : 3) || gsAnchor != 0 || gPortMenuMode || sPresentationHudScope || sHudScope || sHudPlacement ||
++        (((gGs.prim >> 4) & 1) && ((gGs.tex0[ctx] >> 20) & 0x3F) == TBO_PSM) || (sLast != NULL && sLast->tex == d->tex && sLast->battleText) ||
++        lk->energy > 0 || lk->energy_light > 0 || lowres_now(d->target) || gsDrawCount == 0) {
++        return;
++    }
++    sTriRun.r[0] = gGs.prim; sTriRun.r[1] = gGs.tex0[ctx]; sTriRun.r[2] = gGs.tex1[ctx]; sTriRun.r[3] = gGs.clamp[ctx];
++    sTriRun.r[4] = gGs.scissor[ctx]; sTriRun.r[5] = gGs.alpha[ctx]; sTriRun.r[6] = gGs.test[ctx]; sTriRun.r[7] = gGs.frame[ctx];
++    sTriRun.r[8] = gGs.zbuf[ctx]; sTriRun.r[9] = gGs.fba[ctx]; sTriRun.r[10] = gGs.texa;
++    sTriRun.ctx = ctx; sTriRun.toon = sToonWanted; sTriRun.glow = sInGlowChain; sTriRun.frame = gGsFrame;
++    sTriRun.fx = gsFxOff ^ (unsigned)gsSharpBlur << 31;
++    sTriRun.vramGen = gGsVramGen; sTriRun.draws = gsDrawCount; sTriRun.verts = gsVertCount;
++    sTriRun.us = us; sTriRun.vs = vs; sTriRun.zmax = zmax;
++    sTriRun.ku = 1.0f / (16.0f * (float)(1u << ((gGs.tex0[ctx] >> 26) & 15)));
++    sTriRun.kv = 1.0f / (16.0f * (float)(1u << ((gGs.tex0[ctx] >> 30) & 15)));
++    sTriRun.type = type;
++    sTriRun.valid = 1;
++}
++static void gsgpu_draw(int type, int ctx, const GsVertex *v);
+ void GsGpu_Draw(int type, int ctx, const GsVertex *v) {
++    int mode = tri_run_mode();
++    if ((type != 3 && type != 6) || mode == 0 || GS_NO_PICTURE || !tri_run_ok(type, ctx)) {
++        if (mode == 2) { tri_run_why(type, ctx); }
++        gsgpu_draw(type, ctx, v);
++        return;
++    }
++    if (mode == 2) { /* the short way, taken back, then the long way: the same lists? */
++        static unsigned checked, bad;
++        uint32_t at = gsVertCount, nd = gsDrawCount;
++        int target = gsDraws[nd - 1].target;
++        GsDraw want;
++        Vtx w[6];
++        uint32_t nv = type == 6 ? 6 : 3;
++        float zm;
++        uint32_t targetDraws;
++        tri_run_add(type, v);
++        want = gsDraws[nd - 1];
++        memcpy(w, &gsVerts[at], nv * sizeof(Vtx));
++        zm = gsZMax;
++        targetDraws = gsTargets[target].draws;
++        gsDraws[nd - 1].count -= nv;
++        gsTargets[target].draws--;
++        gsVertCount = at;
++        gsgpu_draw(type, ctx, v);
++        checked++;
++        if (gsDrawCount != nd || gsVertCount != at + nv || memcmp(w, &gsVerts[at], nv * sizeof(Vtx)) != 0 || zm != gsZMax ||
++            targetDraws != gsTargets[target].draws || memcmp(&want, &gsDraws[nd - 1], sizeof want) != 0) {
++            bad++;
++        }
++        if ((checked & 0x3FFF) == 0) {
++            fprintf(stderr, "triangle runs: %u joined checked, %u differed; %u the long way\n", checked, bad, gTriRunLong);
++        }
++        return;
++    }
++    tri_run_add(type, v);
++}
++static void gsgpu_draw(int type, int ctx, const GsVertex *v) {
+     if(presentation_hud() && PortHud_Hidden())return;
+     if(sHudScope && (sHudScope & Mods_HudHidden()))return;
+     if (GS_NO_PICTURE) { /* a frame that is only being re-run, or one that is skipped: nothing is drawn */
+@@ -2833,6 +3018,11 @@
+     const GsVertex *flat = &v[n - 1];
+     GsDraw d, *last;
+     int i, packed2d = 0;
++    static int tex2d_on = -1, texGrid; /* WiiU-PORT-LAB: read once, not for each piece */
++    if (tex2d_on < 0) {
++        texGrid = getenv("BT3_TEX_GRID") != NULL && atoi(getenv("BT3_TEX_GRID")) != 0;
++        tex2d_on = !(getenv("BT3_TEX_2D") != NULL && atoi(getenv("BT3_TEX_2D")) == 0);
++    }
+ 
+     if (gsVertCount + 6 > MAX_VERTS || gsDrawCount == MAX_DRAWS) {
+         return;
+@@ -2858,7 +3048,7 @@
+            the piece's rectangle of its sheet (gs.frag has the rule for it, another than the replacement's). Off,
+            a GS pixel of 2D art is one block of output pixels, as on the console. */
+         if ((sSmooth2d && d.tex != gsWhite) ||
+-            (sLast != NULL && sLast->tex == d.tex && sLast->replaced && !(getenv("BT3_TEX_2D") != NULL && atoi(getenv("BT3_TEX_2D")) == 0))) {
++            (sLast != NULL && sLast->tex == d.tex && sLast->replaced && tex2d_on)) {
+             packed2d = 1; /* its rectangle is worked out below, from the vertices */
+         } else {
+             d.misc[3] = (float)SCALE;
+@@ -2916,7 +3106,7 @@
+         /* A replacement follows its piece smoothly whatever "2D filtering" says: sharp means the game's own art as
+            blocks of a GS pixel, which a replacement of several texels per GS pixel is not; held to the GS's grid
+            its letters stepped one after the other while a piece glided (BT3_TEX_GRID=1: the grid rule, to compare). */
+-        d.orig[3] = getenv("BT3_TEX_GRID") != NULL && atoi(getenv("BT3_TEX_GRID")) != 0 ? 0.0f : 1.0f;
++        d.orig[3] = texGrid ? 0.0f : 1.0f;
+     }
+     if (fst && !d.tex_is_target && (prim & (PORT_PRIM_PORTRAIT_LEFT | PORT_PRIM_PORTRAIT_RIGHT))) {
+         /* Resolve one mask across every piece at frame end, after layout. */
+@@ -3246,6 +3436,9 @@
+         d.object=sPresentationObject;
+     draw_push(&d);
+     }
++    if ((type == 3 || type == 6) && tri_run_mode() != 0) {
++        tri_run_begin(type, ctx, &d, us, vs, zmax);
++    }
+ }
+ 
+ /* Vertex program 6 as a shader: one strip of the ground under a fighter, textured with the shadow page (see
+@@ -3661,6 +3854,7 @@
+ static ThaState sTagRenderAnchors;
+ int Port_TagRenderAllyAnchor(int pane,int actor,float *x,float *y){return ThaGet(&sTagRenderAnchors,pane,actor,x,y);}
+ void GsGpu_Native(int effect) {
++    sTriRun.valid = 0; /* (a marker: what follows may be drawn differently) */
+     if (effect >= HUD_PLACEMENT_MARKER && effect < HUD_PLACEMENT_MARKER + HUD_PLACE_COUNT) {
+         sHudPlacement = effect - HUD_PLACEMENT_MARKER;
+         return;
+--- a/port/src/gs/gs_core.c
++++ b/port/src/gs/gs_core.c
+@@ -935,7 +935,21 @@
+ static int seam_exact(uint32_t x, uint32_t y, uint32_t z, float *fx, float *fy) {
+     uint64_t key = seam_key(x, y, z);
+     unsigned slot = (unsigned)((key * 0x9E3779B97F4A7C15ull) >> 50) & (SEAM_SLOTS - 1);
+-    if (sSeamOn != 1 || __atomic_load_n(&sSeam[slot].key, __ATOMIC_ACQUIRE) != key) {
++    if (sSeamOn != 1) {
++        return 0;
++    }
++    if (sizeof(void *) == 4) {
++        /* WiiU-PORT-LAB: a 64-bit atomic read is a library call that takes a lock on a 32-bit processor, for each
++           vertex of the list. A half that is not the key's tells the same: it is not there (or is only now being
++           written, which the read below could miss as well). */
++        const volatile uint32_t *half = (const volatile uint32_t *)&sSeam[slot].key;
++        uint32_t want[2];
++        memcpy(want, &key, sizeof(want));
++        if (half[0] != want[0] || half[1] != want[1]) {
++            return 0;
++        }
++    }
++    if (__atomic_load_n(&sSeam[slot].key, __ATOMIC_ACQUIRE) != key) {
+         return 0;
+     }
+     *fx = sSeam[slot].fx;
+@@ -1002,7 +1016,16 @@
+         gs.vtx[0] = gs.vtx[1]; gs.vtx[1] = gs.vtx[2]; gs.vtx[2] = v;
+     }
+     gs.strip++;
+-    sf = target_get(gs.frame[ctx] & 0x1FF);
++    {   /* (WiiU-PORT-LAB: looked for only when the buffer changes, not for each vertex) */
++        static uint32_t sfFbp = ~0u;
++        static Target *sfLast;
++        uint32_t fb = (uint32_t)gs.frame[ctx] & 0x1FF;
++        if (fb != sfFbp) {
++            sfLast = target_get(fb);
++            sfFbp = fb;
++        }
++        sf = sfLast;
++    }
+     {   /* BT3_GS_STOP=<n>: in the frame named by BT3_GS_FROM, draw only the first n primitives (to find what covers what) */
+         static int stop = -1;
+         static unsigned count, frame = 0xFFFFFFFFu;
+@@ -1037,7 +1060,9 @@
+     }
+     /* BT3_GS_ZDUMP=<frame>: when that frame first draws through the depth tint's table (CLUT 0x3E64), write the
+        depth page (512 x 448 words: depth in the low 24 bits, the byte the effects index on top) to zdump.bin */
+-    if (kick && type == 6 && gs.vcount == 2 && getenv("BT3_GS_ZDUMP") != NULL && (int)sFrame == atoi(getenv("BT3_GS_ZDUMP")) &&
++    static int zdump = -2; /* WiiU-PORT-LAB: read once, not for each sprite */
++    if (zdump == -2) { zdump = getenv("BT3_GS_ZDUMP") != NULL ? atoi(getenv("BT3_GS_ZDUMP")) : -1; }
++    if (kick && type == 6 && gs.vcount == 2 && zdump >= 0 && (int)sFrame == zdump &&
+         ((gs.tex0[ctx] >> 37) & 0x3FFF) == 0x3E64) {
+         static int done;
+         if (!done) {
+@@ -2012,7 +2037,16 @@
+             nreg = 16;
+         }
+         if (flg == 0) { /* PACKED: one quadword per register */
+-            uint32_t r = (tag_hi >> (4 * reg)) & 15;
++            /* (WiiU-PORT-LAB: the tag's register list is taken apart once for the run, not with a 64-bit shift for
++               each register, and the run stays in this loop) */
++            uint8_t regs[16];
++            uint32_t k;
++            for (k = 0; k < 8; k++) {
++                regs[k] = ((uint32_t)tag_hi >> (4 * k)) & 15;
++                regs[k + 8] = ((uint32_t)(tag_hi >> 32) >> (4 * k)) & 15;
++            }
++            do {
++            uint32_t r = regs[reg];
+             uint64_t lo = q[0], hi = q[1];
+ 
+             switch (r) {
+@@ -2035,6 +2069,7 @@
+                 reg = 0;
+                 loops--;
+             }
++            } while (qwc != 0 && loops != 0);
+         } else if (flg == 1) { /* REGLIST: 64 bits per register */
+             int half;
+             for (half = 0; half < 2 && loops != 0; half++) {

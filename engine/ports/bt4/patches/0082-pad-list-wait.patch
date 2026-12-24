@@ -1,0 +1,45 @@
+WiiU-PORT-LAB: BT4_PAD_LIST_WAIT=0 (the Wii U's default): the pad read does not wait for the render thread's last list.
+BT4_HITCH logs that wait when it is 5 ms or more.
+
+--- a/port/src/plat_stub.c
++++ b/port/src/plat_stub.c
+@@ -516,7 +516,14 @@
+ 
+     if (socket == 0) {
+         late_wait();
+-        if (sPaceSlack) {
++        /* WiiU-PORT-LAB: BT4_PAD_LIST_WAIT=0: no such wait. It makes the read a few ms fresher where a list is drawn
++           in 2 ms; on the Wii U a drawn list takes 25-40 ms, and the game stood still for it after each tick that
++           was on time, which made the next one late. Only time: what is read and computed is the same. */
++        PORT_HOST static int listWait = -1;
++        if (listWait < 0) {
++            listWait = getenv("BT4_PAD_LIST_WAIT") == NULL || atoi(getenv("BT4_PAD_LIST_WAIT")) != 0;
++        }
++        if (sPaceSlack && listWait) {
+             extern void Gs_RenderListWait(void); /* gs/gs_core.c: the render thread's drawing of the last list */
+             Gs_RenderListWait();
+         }
+--- a/port/src/gs/gs_core.c
++++ b/port/src/gs/gs_core.c
+@@ -3706,9 +3706,11 @@
+    older by the drawing's time when its picture came (2.4 ms measured at 2x). A game that is behind does not wait
+    here: then the drawing beside the game's work is what the thread is for. */
+ void Gs_RenderListWait(void) {
++    uint64_t t0;
+     if (!sThreaded || pthread_equal(pthread_self(), sThread)) {
+         return;
+     }
++    t0 = hitch_ms() ? now_ns() : 0;
+     Port_TL(27, sJob);
+     pthread_mutex_lock(&sLock);
+     /* (BT4_LIST_AHEAD: a list is pending behind it: the overlap is the point, no wait) */
+@@ -3717,6 +3719,9 @@
+     }
+     pthread_mutex_unlock(&sLock);
+     Port_TL(28, 0);
++    if (t0 != 0 && now_ns() - t0 >= 5000000u) { /* WiiU-PORT-LAB: BT4_HITCH: the pad read's wait for the render thread */
++        fprintf(stderr, "hitch: pad read waited %u ms for the last list\n", (unsigned)((now_ns() - t0) / 1000000u));
++    }
+ }
+ 
+ int Gs_RenderThreaded(void) {

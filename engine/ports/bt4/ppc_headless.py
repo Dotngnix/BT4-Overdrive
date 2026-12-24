@@ -17,6 +17,7 @@ Output: <decomp>/port/build/ppc/bt4_ppc (+ .map, stubs.txt, failed.txt)
               (+ bt4_wiiu.wuhb, the package Cemu and Aroma run with SD card access, and bt4_wiiu.dat: offsets from
               __wpl_dat_base, the RPX's data is placed by the loader; ports/bt4/wiiu/stage-sd.sh lays out the card)
 """
+import hashlib
 import argparse, concurrent.futures, os, pathlib, re, shutil, subprocess, sys
 
 HERE = pathlib.Path(__file__).resolve().parent
@@ -40,6 +41,8 @@ TAG_TEAM_FLAGS = ["-DBT4_TAG_TEAM_EXPANDED", "-DWPL_LOW_REGION"]  # (WPL_LOW_REG
 # is called across this set's edge, directly or through a pointer (checked on the LLVM IR: tools in docs/PERFORMANCE
 # notes); the C library they call is devkitPPC's, hard-float. WPL_RENDER_SOFT=1 builds them soft-float as before.
 RENDER_HARD = {"gs_core.c", "gs_draw.c", "gs_vu1.c", "gs_gpu.c", "gs_sony.c", "gs_texpack.c", "menu_text.c"}
+LIBM_INNER = [f"__ieee754_{n}f" for n in ("acos", "asin", "atan2", "pow", "rem_pio2", "sqrt")] + \
+             [f"__kernel_{n}f" for n in ("cos", "sin", "tan", "rem_pio2")]
 PS2_FLOAT = ["__addsf3", "__subsf3", "__mulsf3", "__divsf3", "__negsf2", "__eqsf2", "__nesf2", "__ltsf2", "__lesf2",
              "__gtsf2", "__gesf2", "__unordsf2", "__fixsfsi", "__fixunssfsi", "__floatsisf", "__floatunsisf"]
 
@@ -208,7 +211,9 @@ class Build:
             flags = flags + TAG_TEAM_FLAGS
             r = self.ee(src, o, flags) if kind == "ee" else self.to_obj(src, o, flags)
             if r.returncode == 0 and ps2:  # the PS2's float unit for this object (softfloat_ps2.c), as on x86
-                r = self.run(["llvm-objcopy"] + [f"--redefine-sym={n}=ps2{n}" for n in PS2_FLOAT] + [str(o)])
+                # (and the game's own newlib maths by names of their own, LIBM_INNER: devkitPPC's libm calls functions of the
+                # same names inside, and got the game's, which take their floats and pointers the PS2's way)
+                r = self.run(["llvm-objcopy"] + [f"--redefine-sym={n}=ps2{n}" for n in PS2_FLOAT + LIBM_INNER] + [str(o)])
             elif r.returncode == 0:
                 # An IEEE object that defines the compiler's float helpers in C (plat_libm.c: on x86 it is the
                 # hardware-float bridge for the software-float code) would call itself once compiled with
@@ -231,6 +236,12 @@ class Build:
         print(f"compile: {len(objs)} objects, {len(self.failed)} failed (see {self.out / 'failed.txt'})")
         for l in self.failed[:25]:
             print("  FAILED", l)
+        # A program with a source left out links (its functions become stubs) and then freezes the console with nothing
+        # in its log (2026-12-23, gs_draw.c): no package from it. (plat_crash.c is a PC's, replaced by wiiu_main.c.)
+        if self.wiiu and [l for l in self.failed if not l.startswith("port/src/plat_crash.c:")]:
+            for old in self.out.glob("bt4_wiiu.wuhb"):
+                old.unlink()
+            raise SystemExit("sources failed: nothing linked")
         return objs
 
     # --- data tables ------------------------------------------------------------------------------------------
@@ -375,6 +386,20 @@ class Build:
         print(f"fp abi: {sum(counts)} float calls in {sum(1 for c in counts if c)} objects bridged to the hard-float libraries ({len(names)} functions)")
         return list(objs) + [fp]
 
+    def check_libm(self, objs):
+        """No object of the program may define a function devkitPPC's libm calls inside itself: the linker takes the
+        program's without a word (story: sinf of the Tag Team radar's cue closed the game on the console)."""
+        gcc = str(DKP / "devkitPPC/bin/powerpc-eabi-gcc")
+        lib = self.run([gcc, "-mcpu=750", "-meabi", "-mhard-float", "-print-file-name=libm.a"]).stdout.strip()
+        syms = self.run([str(DKP / "devkitPPC/bin/powerpc-eabi-nm"), lib]).stdout
+        inner = set(re.findall(r"^\s+U (\S+)$", syms, re.M)) & set(re.findall(r"^\S+ [TW] (\S+)$", syms, re.M))
+        if not inner:
+            raise SystemExit(f"check_libm: nothing read from {lib}")
+        ours = self.run(["llvm-nm", "--defined-only"] + [str(o) for o in objs]).stdout
+        both = sorted(inner & set(re.findall(r"^\S+ [TW] (\S+)$", ours, re.M)))
+        if both:
+            raise SystemExit("the program defines functions the console's libm calls inside: " + " ".join(both))
+
     # --- link -------------------------------------------------------------------------------------------------
     def link(self, objs):
         exe = self.out / ("bt4_wiiu" if self.wiiu else "bt4_ppc")
@@ -469,6 +494,8 @@ class Build:
                    "-Wl,--image-base=0x20000000", "-Wl,--wrap=Progress_Main", "-Wl,-z,norelro",  # (norelro: one writable segment, [__data_start, _end) without a hole)
                    ] + [str(o) for o in objs] + extra + ["-lm"]
             return self.run(cmd)
+        if self.wiiu:
+            self.check_libm(objs)
         r = ld([])
         if self.wiiu:
             # The game's own copies of C library symbols (its data holds the PS2 SDK's newlib `_ctype_` table)
@@ -538,9 +565,20 @@ class Build:
                     rf = self.run([sys.executable, str(HERE / "wiiu/ui/menu_font.py"), str(self.root / "port/third_party/fonts"),
                                    str(self.out / "content/menu_font.bin")])
                     print((rf.stdout + rf.stderr).strip().splitlines()[-1] if (rf.stdout + rf.stderr).strip() else "menu font: ?")
+                    # the Wii U's buttons in the place of the PS2's (task 10.3; gs_draw.c reads them)
+                    shutil.rmtree(self.out / "content/pad", ignore_errors=True)
+                    rf = self.run([sys.executable, str(HERE / "wiiu/ui/pad_icons.py"), str(self.root / "port/third_party/fonts"),
+                                   str(self.out / "content/pad")])
+                    if rf.returncode:
+                        raise SystemExit("pad_icons.py: " + rf.stderr[-500:])
+                    print(rf.stdout.strip())
                     # BT4_PACKAGE_ENV="NAME=value;NAME=value": switches carried in the package (wiiu_main.c reads
                     # fs:/vol/content/env.txt after the card's env.txt), for a console reached only over the network
                     pkg_env = [kv for kv in os.environ.get("BT4_PACKAGE_ENV", "").split(";") if "=" in kv]
+                    git = lambda *a: self.run(["git", "-C", str(HERE), "-c", "safe.directory=*"] + list(a)).stdout.strip()
+                    h = hashlib.sha256()  # (the build's name in its log: the commit, + with changes, the program's own hash)
+                    h.update(exe.with_suffix(".rpx").read_bytes())
+                    pkg_env.append(f"BT4_BUILD_ID={git('rev-parse', '--short', 'HEAD') or 'nogit'}{'+' if git('status', '--porcelain') else ''}-{h.hexdigest()[:10]}")
                     (self.out / "content/env.txt").write_text("".join(kv.strip() + "\n" for kv in pkg_env))
                 if rr.returncode == 0:  # the WUHB: Cemu gives a bare .rpx no SD card permissions, a .wuhb has them
                     art = self.out / "art"  # its icon and splash pictures (wiiu/channel_art.py: drawn, no game art)

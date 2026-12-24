@@ -1,0 +1,168 @@
+WiiU-PORT-LAB: The Wii U's buttons in the place of the PS2's, in pictures and in the port's texts
+Pictures: the package's content/pad (wiiu/ui/pad_icons.py), shown where an Xbox pad's would be. BT4_PAD_ICONS=0: the PS2's.
+
+--- a/port/src/gs/gs_draw.c
++++ b/port/src/gs/gs_draw.c
+@@ -498,6 +498,7 @@
+    of them every frame (lit palettes, the fighters' palettes painted for the see-through pass), which made every
+    texture with a palette in the same page count as new and be decoded again, hundreds per frame on some stages. */
+ extern uint64_t Port_Hash64(const void *src, uint32_t n) __attribute__((weak));
++extern int PortInput_WiiUGlyphs(void); /* gs_input.c */
+ extern uint32_t Gs_BlockNum(uint32_t bp, uint32_t bw, uint32_t psm, uint32_t x, uint32_t y);
+ extern const uint8_t *Gs_BlockRead(uint32_t block, uint32_t *tmp);
+ static uint32_t clut_hash(uint32_t cbp, uint32_t cpsm, uint32_t count) {
+@@ -840,8 +841,14 @@
+         }
+     } else {
+         base = SDL_GetBasePath();
+-        snprintf(path, sizeof(path), "%stbo/ui/%s.png", base != NULL ? base : "", kTboNames[tagEmblem?TBO_TAG_LOGO:id]);
+-        png = SDL_LoadPNG(path);
++        if (!tagEmblem && id >= TBO_BTN_XBOX_A && id <= TBO_BTN_XBOX_RS && PortInput_WiiUGlyphs()) {
++            snprintf(path, sizeof(path), "fs:/vol/content/pad/%s.png", kTboNames[id]); /* WiiU-PORT-LAB: its own buttons */
++            png = SDL_LoadPNG(path);
++        }
++        if (png == NULL) {
++            snprintf(path, sizeof(path), "%stbo/ui/%s.png", base != NULL ? base : "", kTboNames[tagEmblem?TBO_TAG_LOGO:id]);
++            png = SDL_LoadPNG(path);
++        }
+         if (png == NULL) {
+             snprintf(path, sizeof(path), "tbo/ui/%s.png", kTboNames[tagEmblem?TBO_TAG_LOGO:id]);
+             png = SDL_LoadPNG(path);
+@@ -1370,8 +1377,15 @@
+     else return 0;
+ 
+     const char *base = SDL_GetBasePath();
+-    snprintf(path,sizeof(path),"%stbo/ui/%s",base ? base : "",name);
+-    SDL_Surface *png = SDL_LoadPNG(path);
++    SDL_Surface *png = NULL;
++    if (PortInput_WiiUGlyphs()) { /* WiiU-PORT-LAB: the package's */
++        snprintf(path,sizeof(path),"fs:/vol/content/pad/%s",name);
++        png = SDL_LoadPNG(path);
++    }
++    if (!png) {
++        snprintf(path,sizeof(path),"%stbo/ui/%s",base ? base : "",name);
++        png = SDL_LoadPNG(path);
++    }
+     if (!png) {
+         snprintf(path,sizeof(path),"tbo/ui/%s",name);
+         png = SDL_LoadPNG(path);
+--- a/port/src/gs/gs_input.c
++++ b/port/src/gs/gs_input.c
+@@ -623,8 +623,21 @@
+ 
+ static SDL_AtomicInt sXboxGlyphs[2];
+ 
++/* WiiU-PORT-LAB: the Wii U's buttons are shown (BT4_PAD_ICONS=0: the PS2's): the package's own pictures (wiiu/ui/pad_icons.py) in
++   the place of an Xbox pad's, and their names in the port's texts (tbo_text.c) */
++int PortInput_WiiUGlyphs(void) {
++    static int on = -1;
++    if (on < 0) {
++        on = sizeof(void *) == 4 && !(getenv("BT4_PAD_ICONS") != NULL && atoi(getenv("BT4_PAD_ICONS")) == 0);
++    }
++    return on;
++}
++
+ int PortInput_XboxGlyphs(int player) {
+     extern int Port_Setting(const char *, int);
++    if (sizeof(void *) == 4) {
++        return PortInput_WiiUGlyphs();
++    }
+     const int style = Port_Setting("pad_glyph_style", 0);
+     if (style == 1) return 0;
+     if (style == 2) return 1;
+--- a/port/src/gs/tbo_text.c
++++ b/port/src/gs/tbo_text.c
+@@ -68,8 +68,56 @@
+     return l->advance > 0;
+ }
+ 
++/* WiiU-PORT-LAB: a line with the PS2's names of buttons, with the Wii U's (at the same place of the pad; L3 and R3: pressing a
++   stick). `out`: TEXT_MAX. Only whole words, and the words that are also something else only as the port writes them of a
++   button; the line itself when it names none. */
++static const char *pad_names(const char *text, char *out) {
++    extern int PortInput_WiiUGlyphs(void);
++    static const char *const name[][2] = {
++        {"L1", "L"}, {"R1", "R"}, {"L2", "ZL"}, {"R2", "ZR"}, {"R2/RT", "ZR"}, {"L3", "LS"}, {"R3", "RS"}, {"SELECT:", "-:"}, {"Select:", "-:"},
++        {"Start:", "+:"}, {"START", "+"}, {"Tri\xC3\xA1ngulo:", "X:"},
++    };
++    size_t n = 0, i = 0, w, k;
++    int changed = 0;
++    if (!PortInput_WiiUGlyphs()) {
++        return text;
++    }
++    while (text[i] != '\0' && n + 1 < TEXT_MAX) {
++        if (i == 0 || text[i - 1] == ' ' || text[i - 1] == '(') {
++            size_t len;
++            for (w = i; text[w] != '\0' && strchr(" ,.;)", text[w]) == NULL; w++) {
++            }
++            len = w - i;
++            for (k = 0; k < sizeof(name) / sizeof(name[0]); k++) {
++                size_t m = strlen(name[k][0]);
++                if ((len == m || (len == m + 1 && text[i + m] == ':')) && memcmp(text + i, name[k][0], m) == 0) {
++                    size_t r = strlen(name[k][1]);
++                    if (n + r + 1 >= TEXT_MAX) {
++                        return text;
++                    }
++                    memcpy(out + n, name[k][1], r);
++                    n += r;
++                    i += m;
++                    changed = 1;
++                    break;
++                }
++            }
++            if (k < sizeof(name) / sizeof(name[0])) {
++                continue;
++            }
++        }
++        out[n++] = text[i++];
++    }
++    if (!changed || text[i] != '\0') {
++        return text;
++    }
++    out[n] = '\0';
++    return out;
++}
++
+ /* The number of a line (TBO_TEXT_BASE and on), -1 if it cannot be written (no font, no text, no room). */
+ static int text_id(const char *text, int kind, int translate) {
++    char named[TEXT_MAX];
+     if(translate)text=PortOnline_Text(text);
+     uint32_t generation = MenuText_LineGeneration();
+     uint64_t now = SDL_GetTicks();
+@@ -84,6 +132,7 @@
+         if (t != NULL) {
+             text = t;
+         }
++        text = pad_names(text, named);
+     }
+     pthread_mutex_lock(&sLock);
+     for (i = 0; i < TBO_TEXT_SLOTS; i++) {
+@@ -118,6 +167,7 @@
+ /* How far the pen goes for a line, in thousandths of its capitals' height, without keeping it (for laying out:
+    where to break a line). 0 without a font. */
+ static int text_measure(const char *text, int kind, int translate) {
++    char named[TEXT_MAX];
+     if(translate)text=PortOnline_Text(text);
+     int w, h, base, cap, adv;
+     if (text == NULL || text[0] == '\0' || kind < 0 || kind > 1) {
+@@ -128,6 +178,7 @@
+         if (t != NULL) {
+             text = t;
+         }
++        text = pad_names(text, named);
+     }
+     cap = line_cap(kind);
+     adv = MenuText_LineMeasure(kind, text, cap, 0, &w, &h, &base);
+--- a/src/battle/tag_team_hud.inc
++++ b/src/battle/tag_team_hud.inc
+@@ -77,8 +77,8 @@
+  * embedded in the sentence. Stick and shoulder caps share the native outline. */
+ static void TagHud_Key(f32 x,f32 y,const char *key,s32 stick,u32 color){
+ #ifdef PORT
+-    extern int PortInput_XboxGlyphs(int player);
+-    if (PortInput_XboxGlyphs(0) && key[0] && key[1] && !key[2]) {
++    extern int PortInput_XboxGlyphs(int player), PortInput_WiiUGlyphs(void);
++    if (!PortInput_WiiUGlyphs() /* (tbo_text.c names them) */ && PortInput_XboxGlyphs(0) && key[0] && key[1] && !key[2]) {
+         if (key[0]=='L') key=key[1]=='1'?"LB":key[1]=='2'?"LT":key[1]=='3'?"LS":key;
+         if (key[0]=='R') key=key[1]=='1'?"RB":key[1]=='2'?"RT":key[1]=='3'?"RS":key;
+     }

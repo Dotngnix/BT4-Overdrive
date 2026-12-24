@@ -1,0 +1,150 @@
+WiiU-PORT-LAB: The Wii U's buttons in the game's own icon sheet: all of its button pictures
+Select, Start, hold and press have pictures too; the size of the original's, and pushed down on its odd frames.
+
+--- a/include/menu/tbo_art.h
++++ b/include/menu/tbo_art.h
+@@ -53,7 +53,12 @@
+     X(TBO_DIOS_CLIPS, "dios_tube_clips") \
+     X(TBO_DIOS_CRT, "dios_tube_crt") \
+     X(TBO_DIOS_STUDIO, "dios_tube_studio") \
+-    X(TBO_DIOS_BADGES, "dios_tube_badges")
++    X(TBO_DIOS_BADGES, "dios_tube_badges") \
++    X(TBO_BTN_WIIU_MINUS, "btn_wiiu_minus") /* WiiU-PORT-LAB: only in the Wii U's package (wiiu/ui/pad_icons.py) */ \
++    X(TBO_BTN_WIIU_Y_HOLD, "btn_wiiu_y_hold") \
++    X(TBO_BTN_WIIU_X_HOLD, "btn_wiiu_x_hold") \
++    X(TBO_BTN_WIIU_LS_PRESS, "btn_wiiu_ls_press") \
++    X(TBO_BTN_WIIU_RS_PRESS, "btn_wiiu_rs_press")
+ 
+ /* The game and renderer exchange these IDs in GS packets. Appending PNGs
+    must not renumber the IDs used by existing menu objects. */
+--- a/src/battle/col_c_b.c
++++ b/src/battle/col_c_b.c
+@@ -69,8 +69,19 @@
+  * a fixed texture entry. Directional and combination symbols keep their art. */
+ u64 FontIcon_XboxTex0(s32 texture) {
+     extern s32 PortInput_XboxGlyphs(s32 player);
++    extern int PortInput_WiiUGlyphs(void);
+     s32 picture;
+ 
++    if (PortInput_WiiUGlyphs()) { /* WiiU-PORT-LAB: those an Xbox pad's sheet has no picture for: Select, Start, "hold", "press" */
++        switch (texture) {
++            case 8: return TBO_TEX0(TBO_BTN_WIIU_MINUS);
++            case 9: return TBO_TEX0(TBO_BTN_XBOX_MENU);
++            case 24: return TBO_TEX0(TBO_BTN_WIIU_Y_HOLD);
++            case 25: return TBO_TEX0(TBO_BTN_WIIU_X_HOLD);
++            case 26: return TBO_TEX0(TBO_BTN_WIIU_LS_PRESS);
++            case 27: return TBO_TEX0(TBO_BTN_WIIU_RS_PRESS);
++        }
++    }
+     switch (texture) {
+         case 10: case 20: picture = TBO_BTN_XBOX_B; break;
+         case 11: case 21: case 24: picture = TBO_BTN_XBOX_X; break;
+@@ -88,6 +99,23 @@
+         return 0;
+     return TBO_TEX0(picture);
+ }
++
++/* WiiU-PORT-LAB: where a Wii U button goes in the place of a cell of the sheet: y0..y1 is the cell's height, width the
++   original's own (its cell is wider). The pictures are square, and a GS pixel is 0.857 as wide as it is high. The odd frames
++   are the button pushed down. */
++void FontIcon_WiiURect(s32 texture, s32 frame, f32 width, f32 *y0, f32 *y1) {
++    f32 cell = *y1 - *y0;
++    f32 h = width / 0.857f;
++
++    if (h > cell || texture == 24 || texture == 25) { /* (those two have the arrow above the button) */
++        h = cell;
++    }
++    *y0 += (cell - h) * 0.5f;
++    *y1 = *y0 + h;
++    if (frame & 1) {
++        *y0 += h * 0.15f;
++    }
++}
+ #endif
+ 
+ /*
+@@ -140,11 +168,20 @@
+         tu1 = (frame % perRow + 1) * size;
+         tv1 = (frame / perRow + 1) * size;
+ #ifdef PORT
++        extern int PortInput_WiiUGlyphs(void);
+         u64 xbox = FontIcon_XboxTex0(icon->tex);
+         if (xbox) {
+             reg = xbox;
+             tu0 = tv0 = 0;
+             tu1 = tv1 = 1023;
++            if (PortInput_WiiUGlyphs()) {
++                f32 top = (f32)y0, bottom = (f32)y1;
++                f32 width = (f32)icon->advance * scale;
++                FontIcon_WiiURect(icon->tex, frame, width, &top, &bottom);
++                x1 = x0 + (s32)width;
++                y0 = (s32)top;
++                y1 = (s32)bottom;
++            }
+         }
+ #endif
+         (*pkt)[0] = reg;
+--- a/src/battle/hud_c_c.c
++++ b/src/battle/hud_c_c.c
+@@ -415,20 +415,36 @@
+         t = &res->tex[spr->tex];
+         pal = &res->tex[spr->tex + spr->texSub];
+     }
++#ifdef PORT
++    extern HudCRes *FontIcon_GetRes(void);
++    extern u64 FontIcon_XboxTex0(s32 texture);
++    extern int PortInput_WiiUGlyphs(void);
++    extern void FontIcon_WiiURect(s32 texture, s32 frame, f32 width, f32 *y0, f32 *y1);
++    u64 xbox = spr->tex >= 0 && res == FontIcon_GetRes() ? FontIcon_XboxTex0(spr->tex) : 0;
++    f32 top = spr->y0;
++    f32 bottom = spr->y1;
++
++    if (xbox && PortInput_WiiUGlyphs()) {
++        FontIcon_WiiURect(spr->tex, spr->u0 >= 32, (f32)(spr->x1 - spr->x0), &top, &bottom);
++    }
++#else
++    f32 top = spr->y0;
++    f32 bottom = spr->y1;
++#endif
+     p = Dma_BeginDirect();
+     tag = p;
+     p += 2;
+     v[0][0] = spr->x0;
+-    v[0][1] = spr->y0;
++    v[0][1] = top;
+     v[0][3] = 1.0f;
+     v[1][0] = spr->x1;
+-    v[1][1] = spr->y0;
++    v[1][1] = top;
+     v[1][3] = 1.0f;
+     v[2][0] = spr->x0;
+-    v[2][1] = spr->y1;
++    v[2][1] = bottom;
+     v[2][3] = 1.0f;
+     v[3][0] = spr->x1;
+-    v[3][1] = spr->y1;
++    v[3][1] = bottom;
+     v[3][3] = 1.0f;
+     Vu0Cur_MulVec4(v[0], v[0]);
+     Vu0Cur_MulVec4(v[1], v[1]);
+@@ -462,9 +478,6 @@
+         u64 clut = (u64)(pal->clutBlock + cbp) << 37;
+         u64 tex0 = t->tex0 | clut | block | ((u64)0x8000 << 19);
+ #ifdef PORT
+-        extern HudCRes *FontIcon_GetRes(void);
+-        extern u64 FontIcon_XboxTex0(s32 texture);
+-        u64 xbox = res == FontIcon_GetRes() ? FontIcon_XboxTex0(spr->tex) : 0;
+         if (xbox) {
+             tex0 = xbox;
+             uv[0][0] = uv[2][0] = 0;
+--- a/port/src/gs/gs_draw.c
++++ b/port/src/gs/gs_draw.c
+@@ -841,7 +841,7 @@
+         }
+     } else {
+         base = SDL_GetBasePath();
+-        if (!tagEmblem && id >= TBO_BTN_XBOX_A && id <= TBO_BTN_XBOX_RS && PortInput_WiiUGlyphs()) {
++        if (!tagEmblem && ((id >= TBO_BTN_XBOX_A && id <= TBO_BTN_XBOX_RS) || id >= TBO_BTN_WIIU_MINUS) && id < TBO_ART_COUNT && PortInput_WiiUGlyphs()) {
+             snprintf(path, sizeof(path), "fs:/vol/content/pad/%s.png", kTboNames[id]); /* WiiU-PORT-LAB: its own buttons */
+             png = SDL_LoadPNG(path);
+         }

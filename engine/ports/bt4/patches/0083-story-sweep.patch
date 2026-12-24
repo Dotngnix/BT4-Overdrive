@@ -1,0 +1,108 @@
+WiiU-PORT-LAB: BT4_STORY_SWEEP, BT4_STORY_AUTO, BT4_STORY_SECS: story fights played by the CPU, for measuring without menus.
+
+--- a/port/src/headless.c
++++ b/port/src/headless.c
+@@ -18,6 +18,47 @@
+ #include "../../include/battle/emotes.h"
+ #include "../include/bt4_dios_tube.h"
+ 
++/* WiiU-PORT-LAB: story fights for measuring, without menus (with BT3_DEMO=1 and BT3_DEMO_LOOP=1):
++   BT4_STORY_SWEEP=<script,script,...>  each fight is the next story script of the list (0..47), logged; round again
++   BT4_STORY_AUTO=1                     the CPU plays the player's side and "press a button" waits do not wait
++   BT4_STORY_SECS=<n>                   a fight is left after n seconds of fighting (30 ticks each); 0: played out
++   Nothing of a normal session changes. */
++PORT_HOST static int sStoryTicks;
++int Port_StoryAuto(void) {
++    PORT_HOST static int on = -1;
++    if (on < 0) {
++        on = getenv("BT4_STORY_AUTO") != NULL && atoi(getenv("BT4_STORY_AUTO")) != 0;
++    }
++    return on;
++}
++int Port_StoryTimeUp(void) { /* (btl_seq.c: once a tick of the fight) */
++    PORT_HOST static int secs = -1;
++    if (secs < 0) {
++        secs = getenv("BT4_STORY_SWEEP") != NULL && getenv("BT4_STORY_SECS") != NULL ? atoi(getenv("BT4_STORY_SECS")) : 0;
++    }
++    return secs > 0 && ++sStoryTicks > secs * 30;
++}
++static void story_sweep_setup(void) {
++    PORT_HOST static int at = 0; /* (where in the list) */
++    const char *list = getenv("BT4_STORY_SWEEP");
++    int script;
++    extern void BattleSetup_Clear(void);
++    extern void BattleSetup_SetScript(int script);
++    if (list == NULL || *list < '0' || *list > '9') {
++        return;
++    }
++    if (list[at] < '0' || list[at] > '9') {
++        at = 0;
++    }
++    script = atoi(list + at);
++    while (list[at] >= '0' && list[at] <= '9') { at++; }
++    if (list[at] == ',') { at++; }
++    sStoryTicks = 0;
++    BattleSetup_Clear();
++    BattleSetup_SetScript(script);
++    printf("bt4: story sweep: script %d\n", script);
++}
++
+ extern void Battle_ClearWork(void);
+ extern int BattleReplay_Load(void *buf, int size);
+ extern void Demo_SetupBattle(void);
+@@ -275,6 +316,7 @@
+             *(int GAME_PTR)(setup + 0xC0 + 0x208) = 0;
+             *(int GAME_PTR)(setup + 0xC0 + 0x270 + 0x208) = 0;
+         }
++        story_sweep_setup();
+         printf("bt3: attract-demo battle\n");
+         if(getenv("BT4_RENDER_TEST")&&getenv("BT4_NATIVE_DUEL_TEST")) {
+             extern unsigned char GAME_PTR Battle_GetSetup(void);
+--- a/src/battle/btl_seq.c
++++ b/src/battle/btl_seq.c
+@@ -1492,6 +1492,13 @@
+     }
+ #endif
+ #ifdef PORT
++    {   /* WiiU-PORT-LAB: BT4_STORY_SWEEP with BT4_STORY_SECS (measuring): on to the next episode, left as from the pause menu */
++        extern s32 Port_StoryTimeUp(void); /* headless.c */
++        if (Port_StoryTimeUp()) {
++            BattleResult_Set(BTL_RESULT_ABORT, 0);
++            return 6;
++        }
++    }
+     if (Battle_GetMode() != 8 || TagBattle_Active()) {
+ #else
+     if (Battle_GetMode() != 8) {
+--- a/src/battle/btl_script_cmd.c
++++ b/src/battle/btl_script_cmd.c
+@@ -716,6 +716,14 @@
+         } else if (gPad[0].gamePressed & (1 << work->button)) {
+             work->pressed = 1;
+         }
++#ifdef PORT
++        {   /* WiiU-PORT-LAB: BT4_STORY_AUTO: as if the button had been pressed */
++            extern s32 Port_StoryAuto(void);
++            if (Port_StoryAuto()) {
++                work->pressed = 1;
++            }
++        }
++#endif
+         break;
+     case GSC_PHASE_BEGIN_ABORT:
+         ret = 1;
+@@ -997,6 +1005,14 @@
+         s32 side = Gsc_GetInt();
+         s32 count = Gsc_GetInt();
+ 
++#ifdef PORT
++        /* WiiU-PORT-LAB: BT4_STORY_AUTO=1 (a measuring hook): the CPU plays the player's side too */
++        extern s32 Port_StoryAuto(void); /* headless.c */
++        if (Port_StoryAuto()) {
++            BattleSetup_SetSide(side, 2, 0, count, 0, 0, 0, NULL);
++            return 1;
++        }
++#endif
+         BattleSetup_SetSide(side, side != 0 ? 2 : 0, 0, count, 0, 0, 0, NULL);
+     }
+     return 1;

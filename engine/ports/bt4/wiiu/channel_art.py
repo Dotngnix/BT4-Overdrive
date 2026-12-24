@@ -11,6 +11,7 @@ on the splash screens, with the porter's credit. Fonts: Anton and Fira
 Sans Condensed (SIL Open Font License, the port's third_party/fonts), else DejaVu. Used by the .wuhb
 (ppc_headless.py) and the installable package (make-wup.py).
 """
+import hashlib
 import math
 import random
 import sys
@@ -182,15 +183,31 @@ def card(w, h, subtitle=True):
     return im.resize((w, h), Image.LANCZOS)
 
 
+def art_key():
+    """What the pictures are made from: this script, the fonts it finds and the drawing library."""
+    h = hashlib.sha256(Path(__file__).read_bytes() + Image.__version__.encode())
+    for root in FONT_ROOTS + SYSTEM_FONTS:
+        for f in sorted(root.rglob("*.ttf")) if root.exists() else []:
+            h.update(f.name.encode() + f.read_bytes())
+    return h.hexdigest()
+
+
 def main(argv):
     if len(argv) != 1:
         print(__doc__)
         return 2
     out = Path(argv[0])
     out.mkdir(parents=True, exist_ok=True)
+    # drawn again only when this script or a font changed (minutes of drawing, for the same pictures, in every build)
+    key, names = art_key(), ("icon.png", "tv.png", "drc.png")
+    stamp = out / "art.key"
+    if stamp.exists() and stamp.read_text() == key and all((out / n).exists() for n in names):
+        return 0
+    stamp.unlink(missing_ok=True)
     card(128, 128, subtitle=False).save(out / "icon.png")
     card(1280, 720).save(out / "tv.png")
     card(854, 480).save(out / "drc.png")
+    stamp.write_text(key)
     print(f"channel art: {out}/icon.png, tv.png, drc.png")
     return 0
 

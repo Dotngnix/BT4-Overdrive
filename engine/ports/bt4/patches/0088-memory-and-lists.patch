@@ -1,0 +1,721 @@
+WiiU-PORT-LAB: Textures white and Tag Team closing after a long game: memory bounded; the online entries left out; hot list walks shorter
+Texture cache 96 MB on a 32-bit build and halved when a texture gets no memory; the port's screens' pictures released; the frame's arrays half as long on the Wii U; the film decoder ends without memory instead of writing through a null pointer.
+PortOnline_Offered: no online entries on the Wii U (BT4_ONLINE=1 shows them).
+Pending uploads found by a 1 KB key table, seams by a byte tag, headers of joined batches copied only when read, draw_state's memo 32 entries, no clock reads without statistics.
+
+--- a/port/src/gs/gs_core.c
++++ b/port/src/gs/gs_core.c
+@@ -113,6 +113,46 @@
+     return sMaskFree[--sMaskFreeN];
+ }
+ static int sPendN;
++/* Each record's place (hashed) and pages (first << 16 | last), side by side: the walks over the list for each upload read
++   these 2 KB, not a cache line or two of every record (20 KB). BT4_PEND_KEYS=2: checked against the records. */
++static uint32_t sPendKey[GS_PEND_MAX], sPendSpan[GS_PEND_MAX];
++static inline uint32_t pend_key(uint32_t dbp, uint32_t dbw, uint32_t dpsm, uint32_t tx, uint32_t ty, uint32_t tw, uint32_t th) {
++    uint32_t h = (dbp << 12 | dbw << 6 | dpsm) * 0x9E3779B1u;
++    h = (h ^ h >> 15 ^ (tx << 16 | ty)) * 0x85EBCA77u;
++    return (h ^ h >> 13 ^ (tw << 16 | th)) * 0xC2B2AE3Du;
++}
++/* the pending upload of exactly this place and shape (there is one at most: a new one drops it), or -1 */
++static int pend_same(uint32_t dbp, uint32_t dbw, uint32_t dpsm, uint32_t tx, uint32_t ty, uint32_t tw, uint32_t th) {
++    static int mode = -1;
++    uint32_t key = pend_key(dbp, dbw, dpsm, tx, ty, tw, th);
++    int k, found = -1;
++    if (mode < 0) {
++        mode = getenv("BT4_PEND_KEYS") != NULL ? atoi(getenv("BT4_PEND_KEYS")) : 1;
++    }
++    for (k = 0; k < sPendN; k++) {
++        const GsPend *e = &sPend[k];
++        if (sPendKey[k] == key && e->dbp == dbp && e->dbw == dbw && e->dpsm == dpsm && e->tx == tx && e->ty == ty && e->tw == tw && e->th == th) {
++            found = k;
++            break;
++        }
++    }
++    if (mode == 2) {
++        static unsigned checked, bad;
++        int first = -1, ok = 1;
++        for (k = 0; k < sPendN; k++) {
++            const GsPend *e = &sPend[k];
++            ok = ok && sPendSpan[k] == (e->first << 16 | e->last);
++            if (first < 0 && e->dbp == dbp && e->dbw == dbw && e->dpsm == dpsm && e->tx == tx && e->ty == ty && e->tw == tw && e->th == th) {
++                first = k;
++            }
++        }
++        bad += !ok || first != found;
++        if ((++checked & 0xFFFF) == 0) {
++            fprintf(stderr, "pending uploads' keys: %u searches checked, %u differed\n", checked, bad);
++        }
++    }
++    return found;
++}
+ static int sLazyN;     /* records whose data is not hashed yet (blob NULL; pend_resolve) */
+ static int sListWalk; /* inside a list's walk: its data stays put until chain_end */
+ static void pend_resolve_page(uint32_t page);
+@@ -971,6 +1011,10 @@
+    1/16 pixel the rounding was, and a read is checked against its key. BT3_SEAM_ROUND=1: as before. */
+ #define SEAM_SLOTS 16384
+ static struct { volatile uint64_t key; volatile float fx, fy; } sSeam[SEAM_SLOTS];
++/* (WiiU-PORT-LAB: a byte of each slot's key, 0 nothing there: nearly no vertex is a seam's, and each one read a random line
++   of the 256 KB above, not in any cache, to learn it) */
++static volatile uint8_t sSeamTag[SEAM_SLOTS];
++#define SEAM_TAG(hash) ((uint8_t)((uint32_t)((hash) >> 40) & 0xFF) | 1)
+ static int sSeamOn = -1;
+ static int sSeamWiden = 1; /* BT3_SEAM_WIDEN=0: seam triangles at their own size */
+ 
+@@ -983,7 +1027,8 @@
+     float fx, fy;
+     memcpy(&fx, &fxBits, 4);
+     memcpy(&fy, &fyBits, 4);
+-    unsigned slot = (unsigned)((key * 0x9E3779B97F4A7C15ull) >> 50) & (SEAM_SLOTS - 1);
++    uint64_t hash = key * 0x9E3779B97F4A7C15ull;
++    unsigned slot = (unsigned)(hash >> 50) & (SEAM_SLOTS - 1);
+     if (sSeamOn < 0) {
+         sSeamOn = getenv("BT3_SEAM_ROUND") == NULL || atoi(getenv("BT3_SEAM_ROUND")) == 0;
+         sSeamWiden = getenv("BT3_SEAM_WIDEN") == NULL || atoi(getenv("BT3_SEAM_WIDEN")) != 0;
+@@ -992,12 +1037,14 @@
+     sSeam[slot].fx = fx;
+     sSeam[slot].fy = fy;
+     __atomic_store_n(&sSeam[slot].key, key, __ATOMIC_RELEASE);
++    __atomic_store_n(&sSeamTag[slot], SEAM_TAG(hash), __ATOMIC_RELEASE);
+ }
+ 
+ static int seam_exact(uint32_t x, uint32_t y, uint32_t z, float *fx, float *fy) {
+     uint64_t key = seam_key(x, y, z);
+-    unsigned slot = (unsigned)((key * 0x9E3779B97F4A7C15ull) >> 50) & (SEAM_SLOTS - 1);
+-    if (sSeamOn != 1) {
++    uint64_t hash = key * 0x9E3779B97F4A7C15ull;
++    unsigned slot = (unsigned)(hash >> 50) & (SEAM_SLOTS - 1);
++    if (sSeamOn != 1 || sSeamTag[slot] != SEAM_TAG(hash)) {
+         return 0;
+     }
+     if (sizeof(void *) == 4) {
+@@ -1052,15 +1099,16 @@
+         return;
+     }
+     sStat[5]++;
+-    v.x = ((float)(int)x - (float)(gs.xyoffset[ctx] & 0xFFFF)) / 16.0f;
+-    v.y = ((float)(int)y - (float)((gs.xyoffset[ctx] >> 32) & 0xFFFF)) / 16.0f;
++    /* (WiiU-PORT-LAB: 32-bit conversions; from 64 bits each is a library call) */
++    v.x = ((float)(int)x - (float)(int)((uint32_t)gs.xyoffset[ctx] & 0xFFFF)) / 16.0f;
++    v.y = ((float)(int)y - (float)(int)((uint32_t)(gs.xyoffset[ctx] >> 32) & 0xFFFF)) / 16.0f;
+     v.z = z;
+     {   /* a seam's vertex: where it was before the rounding (Port_SeamExact) */
+         float fx, fy;
+         if (sGpu && seam_exact(x, y, z, &fx, &fy)) {
+             seamHit = 1;
+-            v.x = fx - (float)(gs.xyoffset[ctx] & 0xFFFF) / 16.0f;
+-            v.y = fy - (float)((gs.xyoffset[ctx] >> 32) & 0xFFFF) / 16.0f;
++            v.x = fx - (float)(int)((uint32_t)gs.xyoffset[ctx] & 0xFFFF) / 16.0f;
++            v.y = fy - (float)(int)((uint32_t)(gs.xyoffset[ctx] >> 32) & 0xFFFF) / 16.0f;
+         }
+     }
+     v.r = gs.rgbaq & 0xFF; v.g = (gs.rgbaq >> 8) & 0xFF; v.b = (gs.rgbaq >> 16) & 0xFF; v.a = (gs.rgbaq >> 24) & 0xFF;
+@@ -1518,6 +1566,8 @@
+         sLazyN--;
+     }
+     memmove(&sPend[k], &sPend[k + 1], (size_t)(sPendN - k - 1) * sizeof(GsPend));
++    memmove(&sPendKey[k], &sPendKey[k + 1], (size_t)(sPendN - k - 1) * sizeof(uint32_t));
++    memmove(&sPendSpan[k], &sPendSpan[k + 1], (size_t)(sPendN - k - 1) * sizeof(uint32_t));
+     sPendN--;
+ }
+ 
+@@ -1860,24 +1910,10 @@
+                 known = prehash_find(p, full, &hk);
+             }
+             if (noop && known) {
+-                for (k = 0; k < sPendN; k++) {
+-                    GsPend *e = &sPend[k];
+-                    uint64_t eh;
++                k = pend_same(dbp, dbw, dpsm, gs.tx, gs.ty, gs.tw, gs.th);
++                if (k >= 0 && (sPend[k].blob != NULL || sPend[k].hknown) && (sPend[k].blob != NULL ? sPend[k].blob->hash : sPend[k].h) == hk) {
++                    const GsPend *e = &sPend[k];
+                     uint32_t pg, m, own = 1;
+-                    if (!(e->dbp == dbp && e->dbw == dbw && e->dpsm == dpsm && e->tx == gs.tx && e->ty == gs.ty && e->tw == gs.tw &&
+-                          e->th == gs.th && e->bytes == full)) {
+-                        continue;
+-                    }
+-                    if (e->blob != NULL) {
+-                        eh = e->blob->hash;
+-                    } else if (e->hknown) {
+-                        eh = e->h;
+-                    } else {
+-                        break;
+-                    }
+-                    if (eh != hk) {
+-                        break;
+-                    }
+                     for (pg = e->first; pg <= e->last && own; pg++) {
+                         for (m = e->m->mask[pg - e->first]; m != 0 && own; m &= m - 1) {
+                             own = sOwner[(pg * 32 + (uint32_t)__builtin_ctz(m)) & 0x3FFF] == e->serial;
+@@ -1889,7 +1925,6 @@
+                         gs.tpos = gs.tw * gs.th; /* (the transfer done) */
+                         return;
+                     }
+-                    break;
+                 }
+             }
+             if (known) {
+@@ -1900,13 +1935,10 @@
+         b = lazy ? NULL : blob_get(p, full, h);
+         if (lazy || b != NULL) {
+             /* an earlier pending upload of exactly this place and shape is overwritten whole: dropped */
+-            for (k = 0; k < sPendN; k++) {
+-                if (sPend[k].dbp == dbp && sPend[k].dbw == dbw && sPend[k].dpsm == dpsm && sPend[k].tx == gs.tx &&
+-                    sPend[k].ty == gs.ty && sPend[k].tw == gs.tw && sPend[k].th == gs.th) {
+-                    pend_drop(k);
+-                    sDst[6]++;
+-                    break;
+-                }
++            k = pend_same(dbp, dbw, dpsm, gs.tx, gs.ty, gs.tw, gs.th);
++            if (k >= 0) {
++                pend_drop(k);
++                sDst[6]++;
+             }
+             if (sPendN == GS_PEND_MAX) {
+                 pend_apply_oldest();
+@@ -1921,11 +1953,12 @@
+             /* earlier pending uploads whose every block this one writes whole are dead: dropped unwritten */
+             DT0();
+             for (k = 0; k < sPendN; k++) {
+-                GsPend *e = &sPend[k];
+-                uint32_t pg, lo = e->first > first ? e->first : first, hi = e->last < last ? e->last : last, left = 0;
++                GsPend *e;
++                uint32_t pg, ef = sPendSpan[k] >> 16, el = sPendSpan[k] & 0xFFFF, lo = ef > first ? ef : first, hi = el < last ? el : last, left = 0;
+                 if (lo > hi) {
+                     continue;
+                 }
++                e = &sPend[k];
+                 for (pg = lo; pg <= hi; pg++) {
+                     e->m->live[pg - e->first] &= ~r->m->whole[pg - first];
+                 }
+@@ -1950,6 +1983,8 @@
+                     }
+                 }
+             }
++            sPendKey[sPendN] = pend_key(dbp, dbw, dpsm, gs.tx, gs.ty, gs.tw, gs.th);
++            sPendSpan[sPendN] = (first & 511) << 16 | ((first & 511) + (last - first));
+             sPendN++;
+             r->dbp = dbp;
+             r->dbw = dbw;
+--- a/port/src/gs/gs_draw.c
++++ b/port/src/gs/gs_draw.c
+@@ -153,6 +153,7 @@
+ float gsScale = 2;
+ float gsPendingScale;
+ GsTex gsWhite;
++extern void Port_ClaimFresh(void *dst, uint32_t n) __attribute__((weak)); /* (wiiu/upload_rt.c) */
+ GsDraw *gsDraws;
+ uint32_t gsDrawCount;
+ Vtx *gsVerts;
+@@ -287,6 +288,7 @@
+ 
+ static void menu_hd_trim(uint64_t incoming);
+ static void texture_cache_trim(void);
++static void tbo_trim(void);
+ void GsGpu_InterpPump(int ahead_ms, int all);
+ void GsGpu_ListStart(void) {
+     /* In a single-threaded backend the next list can arrive before the final
+@@ -294,6 +296,7 @@
+        so the next interpolation uses the immediately preceding game tick. */
+     if (!gGsResim) { GsGpu_InterpPump(0, 1); }
+     texture_cache_trim();
++    tbo_trim();
+     menu_hd_trim(0);
+     sMenuFree = 0;
+     gDrawStartNs = SDL_GetTicksNS(); /* (gs_gpu.c's clock, where it is compared) */
+@@ -308,6 +311,13 @@
+     return (uint64_t)ts.tv_sec * 1000000000u + (uint64_t)ts.tv_nsec;
+ }
+ 
++/* WiiU-PORT-LAB: the clock is read for BT4_RENDER_STATS only (two reads for each state worked out were 1.7 % of the Wii U's render thread) */
++static int stats_clock(void) {
++    static int on = -1;
++    if (on < 0) on = getenv("BT4_RENDER_STATS") != NULL && atoi(getenv("BT4_RENDER_STATS")) != 0;
++    return on;
++}
++
+ /* GS memory -> an RGBA texture, cached by TEX0 / TEXA and the content of the pages it occupies. */
+ typedef struct Tex {
+     uint64_t tex0, texa;
+@@ -344,6 +354,7 @@
+ static uint16_t sTexBucket[TEX_BUCKETS]; /* index + 1 of a cache entry, 0 = empty (open addressing) */
+ static Tex *sLast; /* the entry the previous lookup returned */
+ static uint64_t sTextureBytes;
++static int sTexShort; /* (WiiU-PORT-LAB: a texture got no memory: texture_cache_trim makes room) */
+ #define HD_ALIAS_COUNT 2048
+ /* Identical menu artwork is repeatedly uploaded at different GS addresses.
+    Remember those addresses without decoding and rerasterizing the same image.
+@@ -545,6 +556,7 @@
+ #undef TBO_NAME
+ static GsTex sTboTex[TBO_ART_COUNT];
+ static unsigned char sTboMissing[TBO_ART_COUNT]; /* not found or not readable: not looked for again */
++static unsigned sTboLast[TBO_ART_COUNT]; /* (WiiU-PORT-LAB: the last list each was asked for: tbo_trim) */
+ static GsTex sLangTex[3];
+ static unsigned char sLangMissing[3];
+ static GsTex sMainTagEmblem;
+@@ -809,6 +821,9 @@
+     cached = tagEmblem ? &sMainTagEmblem : languageArt ? &sLangTex[id - TBO_LANG_BG] : &sTboTex[id];
+     missing = tagEmblem ? &sMainTagEmblemMissing : languageArt ? &sLangMissing[id - TBO_LANG_BG] : &sTboMissing[id];
+     if (*missing) return gsWhite;
++    if (!tagEmblem && !languageArt) {
++        sTboLast[id] = gGsFrame;
++    }
+     if (*cached != 0) {
+         return *cached;
+     }
+@@ -864,6 +879,7 @@
+     if (native == NULL && rgba == NULL) {
+         fprintf(stderr, "bt3: artwork: cannot read %s\n", languageArt ? "EU disc selector textures" : path);
+         *missing = 1;
++        sTexShort = 1; /* (the file is there on the console: it was the memory) */
+         return gsWhite;
+     }
+     if (rgba != NULL) {
+@@ -903,6 +919,24 @@
+     return tex;
+ }
+ 
++/* WiiU-PORT-LAB: the port's own screens' pictures (Tag Team's are up to 6 MB each) stayed for good once shown: gone when
++   no list has asked for them for some seconds; the screen reads them again when it is entered */
++static void tbo_trim(void) {
++    int i;
++    if (sizeof(void *) != 4 || (gGsFrame & 63) != 0) {
++        return;
++    }
++    if ((gGsFrame & 511) == 0) { /* (one that got no memory is tried again: it stayed white until the game was closed) */
++        memset(sTboMissing, 0, sizeof(sTboMissing));
++    }
++    for (i = 0; i < TBO_ART_COUNT; i++) {
++        if (sTboTex[i] != 0 && gGsFrame - sTboLast[i] > 300) {
++            sBackend->texDestroy(sTboTex[i]);
++            sTboTex[i] = 0;
++        }
++    }
++}
++
+ /* Rebuild address indexes after compaction. No cross-address replacement sharing.
+    Aliases contain array indices and must be invalidated when entries move. */
+ /* WiiU-PORT-LAB: BT4_TEX_REUSE's entries share GPU textures (shared = 1): one retired from the cache is destroyed
+@@ -963,11 +997,14 @@
+     unsigned i,n=0,retired=0;
+     if(!budget) { /* (read once: getenv each list) */
+         const char *setting=getenv("BT3_TEXTURE_CACHE_MB");
+-        budget=192ull<<20;
++        budget=(sizeof(void *)==4?96ull:192ull)<<20; /* (WiiU-PORT-LAB: the console has ~860 MB for everything) */
+         if(setting) {int mb=atoi(setting);if(mb>=32&&mb<=2048)budget=(uint64_t)mb<<20;}
+     }
+-    if(sTextureBytes<=budget)return;
++    if(sTextureBytes<=budget&&!sTexShort)return;
+     target=budget-budget/8;
++    /* WiiU-PORT-LAB: no memory was left for a texture (it was drawn white, and decoded again each picture to fail again:
++       the character select after a long game, 17 pictures/s): half of what is kept goes, however far from the budget */
++    if(sTexShort&&target>sTextureBytes/2)target=sTextureBytes/2;
+     for(i=0;i<(unsigned)gsTexCount;++i) {
+         Tex *t=&sTex[i];
+         if(sTextureBytes>target && gGsFrame-t->last>4) {
+@@ -975,6 +1012,11 @@
+         } else sTex[n++]=*t;
+     }
+     if(retired) {gsTexCount=n;tex_retire_flush();texture_cache_reindex();}
++    if(sTexShort) {
++        static unsigned told;
++        if(told++<50)fprintf(stderr,"bt3: no memory for a texture: %u of the older ones let go, %u MB kept\n",retired,(unsigned)(sTextureBytes>>20));
++        sTexShort=0;
++    }
+     if(getenv("BT3_MEMORY_LOG"))fprintf(stderr,"texture working set: frame=%u MiB=%llu entries=%d retired=%u\n",
+         gGsFrame,(unsigned long long)(sTextureBytes>>20),gsTexCount,retired);
+ }
+@@ -1313,6 +1355,7 @@
+ /* WiiU-PORT-LAB: BT4_RENDER_STATS (gs_core.c prints them): texture_get's calls, the content hashes worked out again,
+    the textures made (cache misses) and the nanoseconds of each part */
+ unsigned gRsTexCalls, gRsTexRehash, gRsTexMade, gRsTexIdGen;
++static unsigned gRsTexMadeAll; /* (never set back: draw_state's memo) */
+ static uint64_t sRsSyncNs, sRsDecodeNs, sRsUploadNs, sRsPackNs1; /* (the texture being made: for the BT4_RENDER_STATS=2 line) */
+ uint64_t gRsTexRehashNs, gRsTexMadeNs, gRsTexPackNs;
+ /* WiiU-PORT-LAB: BT4_TEX_RAW (on unless =0). The texture cache's key hashes whole GS pages, so a texture sent again
+@@ -1494,7 +1537,7 @@
+                 }
+             }
+         } else {
+-            uint64_t h0 = gpu_now();
++            uint64_t h0 = stats_clock() ? gpu_now() : 0;
+             gRsTexRehash++;
+             gen = blockid_on() ? tex_id_gen(tbp, tbw, psm, tw, th, bits, cbp, cpsm) : 0;
+             if (gen != 0) {
+@@ -1549,7 +1592,7 @@
+                 sum += gGsPageGen[(cbp / 32) & 511] * 3u + gGsPageGen[(cbp / 32 + 1) & 511] * 5u;
+             }
+             memo[slot].sum = sum;
+-            gRsTexRehashNs += gpu_now() - h0;
++            if (h0) gRsTexRehashNs += gpu_now() - h0;
+         }
+     }
+     gRsTexCalls++;
+@@ -1623,6 +1666,7 @@
+     }
+     tex_t0 = gpu_now();
+     gRsTexMade++;
++    gRsTexMadeAll++;
+     sRsSyncNs = sRsDecodeNs = sRsUploadNs = sRsPackNs1 = 0;
+     selectedFont = MenuText_WantsTexture((int)tw, (int)th, bits <= 8, (int)tbp, (int)cbp);
+     if (raw_on() && !gPortMenuMode && !menuHd && !localizedMenu && !selectedFont && !originalBootText && !xboxOptions &&
+@@ -1889,6 +1933,7 @@
+     t = &sTex[gsTexCount];
+     t->tex = replaced ? pack_texture(&pack) : sBackend->texCreate(rw, rh, GS_TEXFMT_RGBA8, 1);
+     if (t->tex == 0) {
++        sTexShort = 1;
+         free(px);
+         return gsWhite;
+     }
+@@ -2213,7 +2258,7 @@
+         return;
+     }
+     d.pipeline = pipeline_get(ctx, 0, 4, 0);
+-    d.blendc = (float)((gGs.alpha[ctx] >> 32) & 0xFF) / 128.0f;
++    d.blendc = (float)(int)((uint32_t)(gGs.alpha[ctx] >> 32) & 0xFF) / 128.0f;
+     d.misc[0] = ((gGs.zbuf[ctx] >> 24) & 15) == 0 ? 4294967295.0f : ((gGs.zbuf[ctx] >> 24) & 15) == 1 ? 16777215.0f : 65535.0f;
+     d.scissor[0] = (int)(sc & 0x7FF) * SCALE;
+     d.scissor[1] = (int)((sc >> 32) & 0x7FF) * SCALE;
+@@ -2442,8 +2487,8 @@
+     d->mode[3] = (test & 1) && ((test >> 12) & 3) == 0 ? (int32_t)((test >> 1) & 7) + 1 : 0;
+     d->misc[0] = (float)((test >> 4) & 0xFF);
+     d->misc[1] = ((test >> 14) & 1) ? (float)(1 + (int)((test >> 15) & 1)) : 0.0f; /* DATE, DATM */
+-    d->misc[2] = (float)(gGs.fba[ctx] & 1);
+-    d->blendc = (float)((gGs.alpha[ctx] >> 32) & 0xFF) / 128.0f;
++    d->misc[2] = (float)(int)((uint32_t)gGs.fba[ctx] & 1);
++    d->blendc = (float)(int)((uint32_t)(gGs.alpha[ctx] >> 32) & 0xFF) / 128.0f;
+     {
+         float ts = lowres_now(d->target) ? 1.0f : SCALE; /* (a work buffer at the PS2's resolution: target_lowres) */
+         d->scissor[0] = (int)(sc & 0x7FF) * ts;
+@@ -2469,14 +2514,28 @@
+     uint64_t r[11];
+     GsDraw d;
+     float us, vs;
++    Tex *last;               /* (sLast after it) */
++    int src, targets;        /* the buffer on the texture's page, -1 none; how many buffers there were */
++    unsigned made;           /* textures made until then: making one can throw another out */
+ } DsMemo;
+-/* (four answers, one per kind of draw: a fighter's strips come as the model and then its shading layer, one after
+-   the other, and with one answer kept each undid the other's: more than half the calls missed) */
+-static DsMemo sDsMemo[4];
++/* (a small table by the registers' hash: a fighter's strips come as the model and then its shading layer, and its
++   parts go back to textures used a moment before. BT4_DS_WAYS=0: four answers, one per kind of draw, as before) */
++#define DS_WAYS 32
++static DsMemo sDsMemo[4 + DS_WAYS];
++static int sDsAny; /* (something is remembered) */
++static int ds_ways(void) {
++    static int on = -1;
++    if (on < 0) on = getenv("BT4_DS_WAYS") == NULL || atoi(getenv("BT4_DS_WAYS")) != 0;
++    return on;
++}
+ 
+ static void ds_forget(void) {
+     int i;
+-    for (i = 0; i < 4; i++) {
++    if (!sDsAny) {
++        return;
++    }
++    sDsAny = 0;
++    for (i = 0; i < 4 + DS_WAYS; i++) {
+         sDsMemo[i].valid = 0;
+     }
+ }
+@@ -2497,9 +2556,9 @@
+ unsigned gRsDsCalls, gRsDsFull; /* (BT4_RENDER_STATS: draw_state's calls, those not answered from the memo) */
+ uint64_t gRsDsFullNs;
+ static int draw_state_full_timed(int ctx, int topo, int sprite, int vu, GsDraw *d, float *us, float *vs) {
+-    uint64_t t0 = gpu_now();
++    uint64_t t0 = stats_clock() ? gpu_now() : 0;
+     int ok = draw_state_full(ctx, topo, sprite, vu, d, us, vs);
+-    gRsDsFullNs += gpu_now() - t0;
++    if (t0) gRsDsFullNs += gpu_now() - t0;
+     gRsDsFull++;
+     return ok;
+ }
+@@ -2646,21 +2705,29 @@
+     r[0] = gGs.prim; r[1] = gGs.tex0[ctx]; r[2] = gGs.tex1[ctx]; r[3] = gGs.clamp[ctx]; r[4] = gGs.scissor[ctx];
+     r[5] = gGs.alpha[ctx]; r[6] = gGs.test[ctx]; r[7] = gGs.frame[ctx]; r[8] = gGs.zbuf[ctx]; r[9] = gGs.fba[ctx];
+     r[10] = gGs.texa;
+-    m = &sDsMemo[(vu & 1) | (sToonWanted ? 2 : 0)];
++    if (ds_ways()) {
++        uint64_t h = r[1] ^ (r[1] >> 32) ^ r[0] * 7 ^ r[5] * 13 ^ r[6] * 29 ^ r[8];
++        uint32_t w = (uint32_t)h ^ (uint32_t)(h >> 32);
++        w = (w ^ (uint32_t)(vu & 1) ^ (sToonWanted ? 2u : 0u)) * 0x9E3779B1u;
++        m = &sDsMemo[4 + (w >> 27)];
++    } else {
++        m = &sDsMemo[(vu & 1) | (sToonWanted ? 2 : 0)];
++    }
+     for (i = 0, diff = 0; i < 11; i++) { /* (inline: a call to memcmp for 88 bytes cost more than it saved) */
+         diff |= m->r[i] ^ r[i];
+     }
+     if (m->valid && diff == 0 && m->ctx == ctx && m->topo == topo && m->vu == vu && m->toon == sToonWanted &&
+         m->glow == sInGlowChain && m->frame == gGsFrame &&
+         (m->vramGen == gGsVramGen || (ds_pages_on() && m->texSum == ds_tex_sum(r[1]) && (m->vramGen = gGsVramGen, 1))) &&
+-        m->fx == (gsFxOff ^ (unsigned)gsSharpBlur << 31)) {
++        m->fx == (gsFxOff ^ (unsigned)gsSharpBlur << 31) && m->made == gRsTexMadeAll && m->targets == gsTargetCount &&
++        !target_has_image(m->src, 0, r[1])) {
+         if (mode == 2) {
+             static unsigned hits, bad;
+             GsDraw c;
+             float cu, cv;
+             int cok = draw_state_full(ctx, topo, sprite, vu, &c, &cu, &cv);
+             hits++;
+-            if (!cok || memcmp(&c, &m->d, sizeof(c)) != 0 || cu != m->us || cv != m->vs) {
++            if (!cok || memcmp(&c, &m->d, sizeof(c)) != 0 || cu != m->us || cv != m->vs || sLast != m->last || sWholeFrame != m->whole) {
+                 bad++;
+             }
+             if ((hits & 0xFFFF) == 0) {
+@@ -2671,6 +2738,7 @@
+         *us = m->us;
+         *vs = m->vs;
+         sWholeFrame = m->whole;
++        sLast = m->last;
+         return 1;
+     }
+     ok = draw_state_full_timed(ctx, topo, sprite, vu, d, us, vs);
+@@ -2680,6 +2748,11 @@
+     }
+     m->valid = !d->tex_is_target && !(((r[0] >> 4) & 1) && ((r[1] >> 20) & 0x3F) == TBO_PSM);
+     if (m->valid) {
++        sDsAny = 1;
++        m->last = sLast;
++        m->made = gRsTexMadeAll;
++        m->targets = gsTargetCount;
++        m->src = ((r[0] >> 4) & 1) ? GsDraw_TargetGet((uint32_t)((r[1] & 0x3FFF) / 32), 0) : -1;
+         m->ctx = ctx;
+         m->topo = topo;
+         m->vu = vu;
+@@ -2976,6 +3049,9 @@
+             q[i] = v[i].q != 0.0f ? v[i].q : 1.0f;
+         }
+     }
++    if (Port_ClaimFresh != NULL) {
++        Port_ClaimFresh(&gsVerts[gsVertCount], (type == 6 ? 6 : 3) * sizeof(Vtx)); /* (written whole by the puts: not read first) */
++    }
+     if (type == 6) { /* (as gsgpu_draw's sprite that reads a buffer, its half pixel included) */
+         const GsVertex *a = &v[0], *b = &v[1];
+         Vtx *o = &gsVerts[gsVertCount];
+@@ -3547,7 +3623,6 @@
+     {   /* (the array, its count and the first vertex in locals: through the globals every index stored was
+            followed by loading them again, the store possibly being to them) */
+         uint32_t *ix = gsVuIdx, n = gsVuIdxCount, v0 = gsVuVertCount;
+-        extern void Port_ClaimFresh(void *dst, uint32_t n) __attribute__((weak)); /* (wiiu/upload_rt.c) */
+         if (Port_ClaimFresh != NULL) {
+             Port_ClaimFresh(&ix[n], (count - 2) * 3 * 4); /* (the lines the triangles fill whole: not read first) */
+         }
+@@ -3593,7 +3668,6 @@
+ /* WiiU-PORT-LAB: a strip of `count` vertices from v0 as triangles at the end of gsVuIdx (GsGpu_DrawVu0, GsGpu_DrawVu4 and the
+    runs below had the same loop each) */
+ static inline __attribute__((always_inline)) void vu_strip(uint32_t v0, uint32_t count) {
+-    extern void Port_ClaimFresh(void *dst, uint32_t n) __attribute__((weak)); /* (wiiu/upload_rt.c) */
+     uint32_t *ix = &gsVuIdx[gsVuIdxCount], i;
+     if (Port_ClaimFresh != NULL) {
+         Port_ClaimFresh(ix, (count - 2) * 3 * 4); /* (the lines the triangles fill whole: not read first) */
+@@ -3659,6 +3733,9 @@
+         gsTargets[l->target].draws++;
+     } else {
+         uint32_t n = gsDrawCount, k;
++        if (Port_ClaimFresh != NULL) {
++            Port_ClaimFresh(&gsDraws[n], 2 * sizeof(GsDraw)); /* (written whole just below: not read first) */
++        }
+         words_copy(&gsDraws[n], &gsDraws[n - 2], sizeof(GsDraw));
+         words_copy(&gsDraws[n + 1], &gsDraws[n - 1], sizeof(GsDraw));
+         gsDraws[n].first = gsDraws[n + 1].first = first;
+@@ -3819,7 +3896,6 @@
+         vu_strip(gVuPoolBase >= 0 ? (uint32_t)gVuPoolBase : gsVuVertCount, count); /* strip -> triangles */
+     } else { /* (locals: see GsGpu_DrawVu6) */
+         uint32_t *ix = gsVuIdx, n = gsVuIdxCount, v0 = gVuPoolBase >= 0 ? (uint32_t)gVuPoolBase : gsVuVertCount;
+-        extern void Port_ClaimFresh(void *dst, uint32_t n) __attribute__((weak)); /* (wiiu/upload_rt.c) */
+         if (Port_ClaimFresh != NULL) {
+             Port_ClaimFresh(&ix[n], (count - 2) * 3 * 4); /* (the lines the triangles fill whole: not read first) */
+         }
+--- a/port/src/gs/gs_draw.h
++++ b/port/src/gs/gs_draw.h
+@@ -17,11 +17,18 @@
+ #define GS_W 1024
+ #define GS_H 1024
+ 
+-#define MAX_VERTS (1 << 20)
+ #define MAX_DRAWS (1 << 16)
+ #define MAX_TARGETS 24
++#ifdef __WIIU__ /* WiiU-PORT-LAB: two sets of these arrays exist (gs_gx2.c zc_next): 60 MB, 120 at the other sizes, that the textures
++                   need. The most a list has used is printed (gs_gx2.c lists_peak) */
++#define MAX_VERTS (1 << 19)
++#define MAX_VU_VERTS (1 << 18)
++#define MAX_VU_IDX (1 << 19)
++#else
++#define MAX_VERTS (1 << 20)
+ #define MAX_VU_VERTS (1 << 19)
+ #define MAX_VU_IDX (1 << 20)
++#endif
+ #define MAX_VU_UNIFORMS 8192
+ #define MAX_TEX 8192
+ #define TEX_BUCKETS 32768 /* a power of two, four times MAX_TEX */
+--- a/port/src/gs/gs_vu1.c
++++ b/port/src/gs/gs_vu1.c
+@@ -318,6 +318,19 @@
+ /* (a list's start: the share of the ring this frame may take) */
+ void GsVu1_CcFrame(void) { sPoolFrameUsed = 0; }
+ /* (the chain is replayed) */
++static inline void cc_header(const CcEv *e) { /* a batch's header into the buffer its unpack would have written */
++    uint32_t *o = (uint32_t *)&vu.mem[(vu.tops & 0x3FF) * 16], w, n = e->hdr * 4u; /* (in line: memcpy is a call in this build) */
++    const uint32_t *i = (const uint32_t *)e->data;
++    for (w = 0; w < n; w++) {
++        o[w] = i[w];
++    }
++}
++/* Does the batch after the next write its header over this one's? (The double buffer turns: that one's buffer is this
++   one's, the next one's is the other, whole headers apart.) */
++static inline int cc_covered(const CcEv *e, int k, int n) {
++    uint32_t other = vu.dbf ? vu.base : vu.base + vu.ofst, again = vu.dbf ? vu.base + vu.ofst : vu.base;
++    return k + 2 < n && e[k + 2].hdr >= e[k].hdr && again == vu.tops && ((other - again) & 0x3FF) >= CC_HDR_MAX && ((again - other) & 0x3FF) >= CC_HDR_MAX;
++}
+ void GsVu1_CcReplay(const void *events, int n, uint32_t cycle) {
+     extern int GsGpu_VuRunMode(void), GsGpu_VuRunEnd(int layers, uint32_t count), GsGpu_VuRunAdd(uint32_t v0, uint32_t count); /* gs_draw.c */
+     extern void GsGpu_VuRunBegin(void), GsGpu_VuRunCheck(int after, uint32_t v0, uint32_t count);
+@@ -338,24 +351,23 @@
+     int mode = !GsGpu_Enabled() || VuOut_Watched() ? 0 : GsGpu_VuRunMode();
+     for (k = 0; k < n; k++) {
+         int check = 0;
+-        if (e[k].hdr != 0) {
+-            uint32_t *o = (uint32_t *)&vu.mem[(vu.tops & 0x3FF) * 16], w; /* (in line: memcpy is a call in this build) */
+-            const uint32_t *i = (const uint32_t *)e[k].data;
+-            for (w = 0; w < e[k].hdr * 4u; w++) {
+-                o[w] = i[w];
++        int add = mode == 1 && open && e[k].same && e[k].count >= 3; /* (the registers and constants of the batch before) */
++        if (add && GsGpu_VuRunAdd((uint32_t)e[k].pool, e[k].count)) {
++            /* (nothing read the header: it is only left in VU memory for who comes after, and the batch after the next
++               writes its own over it) */
++            if (!cc_covered(e, k, n)) {
++                cc_header(&e[k]);
+             }
++            vu_flip();
++            sP4Batches++; /* (as call_inner2: only program 4 reads it) */
++            sHle++;
++            sStatKicks++;
++            continue;
+         }
+-        if (mode != 0 && open && e[k].same && e[k].count >= 3) { /* (the registers and constants of the batch before) */
+-            if (mode == 2) {
+-                check = 1;
+-                GsGpu_VuRunCheck(0, (uint32_t)e[k].pool, e[k].count);
+-            } else if (GsGpu_VuRunAdd((uint32_t)e[k].pool, e[k].count)) {
+-                vu_flip();
+-                sP4Batches++; /* (as call_inner2: only program 4 reads it) */
+-                sHle++;
+-                sStatKicks++;
+-                continue;
+-            }
++        cc_header(&e[k]);
++        if (mode == 2 && open && e[k].same && e[k].count >= 3) {
++            check = 1;
++            GsGpu_VuRunCheck(0, (uint32_t)e[k].pool, e[k].count);
+         }
+         if (mode != 0) {
+             GsGpu_VuRunBegin();
+--- a/port/src/gs/online_language.c
++++ b/port/src/gs/online_language.c
+@@ -6,6 +6,17 @@
+ extern int Port_GameProfilePortuguese(void);
+ static int sRaw;
+ void PortOnline_Raw(int on){if(on)sRaw++;else if(sRaw)sRaw--;}
++/* WiiU-PORT-LAB: this build has no network play (gs/net.c's functions are absent): its entries are left out of the main
++   menu and of Tag Team's */
++int PortOnline_Offered(void){
++#ifdef __WIIU__
++    static int on=-1;
++    if(on<0)on=getenv("BT4_ONLINE")!=NULL&&atoi(getenv("BT4_ONLINE"))!=0;
++    return on;
++#else
++    return 1;
++#endif
++}
+ static const char *const kRankedText[][3]={
+ {"Wins earn +13, +15, +17... A normal defeat ends your streak and costs 1 to 32 points based on both ratings, with no percentage penalty. Confirmed abandonment costs 100 points, down to zero. Your opponent receives the normal win reward. Draws keep points and streaks.",
+  "Las victorias suman +13, +15, +17... Perder corta la racha y descuenta de 1 a 32 puntos según ambas puntuaciones, sin penalización porcentual. Abandonar cuesta 100 puntos, hasta cero. El rival recibe la recompensa normal de victoria. Empatar conserva puntos y racha.",
+--- a/port/src/gs/online_language.h
++++ b/port/src/gs/online_language.h
+@@ -5,6 +5,7 @@
+ #endif
+ const char *PortOnline_Text(const char *text);
+ void PortOnline_Raw(int on);
++int PortOnline_Offered(void); /* do the menus offer online play? (Wii U: only with BT4_ONLINE=1) */
+ #ifdef __cplusplus
+ }
+ #endif
+--- a/port/src/plat_mpeg2.c
++++ b/port/src/plat_mpeg2.c
+@@ -409,6 +409,11 @@
+         m->mbh = (h + 15) / 16;
+         free(m->y);
+         m->y = calloc(1, (size_t)m->mbw * m->mbh * 384);
++        if (m->y == NULL) { /* (WiiU-PORT-LAB: no memory: the film ends, it wrote through the null pointer) */
++            m->width = m->height = 0;
++            m->eof = 1;
++            return;
++        }
+         m->cb = m->y + (size_t)m->mbw * m->mbh * 256;
+         m->cr = m->cb + (size_t)m->mbw * m->mbh * 64;
+         memset(m->cb, 128, (size_t)m->mbw * m->mbh * 128);
+@@ -518,8 +523,14 @@
+                 continue;
+             }
+             if (m->esSize + len > m->esCap) {
+-                m->esCap = (m->esSize + len) * 2 + 65536;
+-                m->es = realloc(m->es, m->esCap);
++                size_t cap = (m->esSize + len) * 2 + 65536;
++                uint8_t *es = realloc(m->es, cap);
++                if (es == NULL) { /* (as above) */
++                    m->eof = 1;
++                    return 0;
++                }
++                m->es = es;
++                m->esCap = cap;
+             }
+             memcpy(m->es + m->esSize, m->pack + skipBytes, len - skipBytes);
+             m->esSize += len - skipBytes;
+@@ -552,6 +563,10 @@
+         vlc_init();
+     }
+     m = calloc(1, sizeof(Mpeg2));
++    if (m == NULL) {
++        fclose(fp);
++        return NULL;
++    }
+     m->fp = fp;
+     return m;
+ }
+--- a/src/menu/menu_a.c
++++ b/src/menu/menu_a.c
+@@ -426,7 +426,7 @@
+         }
+         gMainMenu->items[gMainMenu->itemCount++] = i;
+ #ifdef PORT
+-        if (i == MAINMENU_TAG) {
++        if (i == MAINMENU_TAG && PortOnline_Offered()) {
+             gMainMenu->items[gMainMenu->itemCount++] = MAINMENU_TBO;
+         }
+ #endif
+--- a/src/menu/port_tbo.c
++++ b/src/menu/port_tbo.c
+@@ -1626,7 +1626,7 @@
+     Pad *pad=&gPad[0];
+     if(sTagConfigRoom||(sTb->mode==TB_TAG_OPTIONS&&Tb_TagCameraFromShared()))return 0;
+     if(sTb->mode!=TB_TAG&&sTb->mode!=TB_TAG_OPTIONS)return 0;
+-    Ps_Prompt(4,sTb->tagSection==TAG_LOCAL?"Online Battles":
++    Ps_Prompt(4,sTb->tagSection==TAG_LOCAL?(PortOnline_Offered()?"Online Battles":"Camera mode"):
+         sTb->tagSection==TAG_ONLINE?"Camera mode":"Local Battle");
+     if(!live)return 0;
+     if(pad->gamePressed&PADG_TRIANGLE){
+@@ -1639,7 +1639,9 @@
+     if(!dir)return 0;
+     static const s32 sections[]={TAG_LOCAL,TAG_ONLINE,TAG_CAMERA};
+     s32 index=sTb->tagSection==TAG_LOCAL?0:sTb->tagSection==TAG_ONLINE?1:2;
+-    Tb_TagSection(sections[Ps_Wrap(index+dir,0,2)]);
++    index=Ps_Wrap(index+dir,0,2);
++    if(sections[index]==TAG_ONLINE&&!PortOnline_Offered())index=Ps_Wrap(index+dir,0,2); /* (passed over) */
++    Tb_TagSection(sections[index]);
+     Snd_PlaySe(1,0);
+     return 1;
+ }

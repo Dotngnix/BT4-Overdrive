@@ -27,9 +27,9 @@ Wii U, a partir de la decompilación en C del juego.
 |---|---|
 | 📺 **Imagen** | Sale a la resolución de la tele (1080p), con pantalla ancha |
 | 🔤 **HUD moderno** | Barras, contadores y textos nítidos, dibujados a resolución completa |
-| 🧭 **Menús nuevos** | Menú principal y submenús (Duelo, Historia Dragón, Gira Mundial, Opciones…) rediseñados, nítidos y más fluidos *(en el código fuente; llegan en la próxima versión descargable)* |
-| 🎮 **GamePad** | Se juega con el mando de la Wii U; el botón HOME funciona |
-| ⚡ **Rendimiento** | ~28 imágenes por segundo en las peleas más pesadas (se sigue mejorando) |
+| 🧭 **Menús nuevos** | Menú principal y submenús (Duelo, Historia Dragón, Gira Mundial, Opciones…) rediseñados, nítidos y más fluidos |
+| 🎮 **GamePad** | Se juega con el mando de la Wii U y los avisos muestran **sus botones** (A, B, X, Y, L, R, ZL, ZR); el botón HOME funciona |
+| ⚡ **Rendimiento** | ~29 imágenes por segundo de media en las peleas del modo historia (se sigue mejorando) |
 
 > [!IMPORTANT]
 > **Este proyecto no trae el juego.** Necesitas **tu propia copia** del disco de PS2. El instalador la
@@ -136,9 +136,9 @@ abre un [issue](../../issues) contando en qué momento ocurre.
 ## 📈 Estado
 
 - ✅ Se juega en la **Wii U real**: menús, peleas, modo historia, HOME y salida.
-- ⚡ ~28 imágenes/s en las peleas pesadas; el objetivo es **30 estables**.
-- 🧭 Menús nuevos en el código: el menú principal pasa de ~31 a ~43 imágenes/s y el de Duelo de ~28 a ~45 en la consola.
-- 🚧 Algunos escenarios grandes (ciudad, Namek, mapa destruido) van más lentos: es lo próximo que se optimiza.
+- ⚡ ~29 imágenes/s de media en las peleas del modo historia; el objetivo es **30 estables**.
+- 🧭 Menús nuevos: el menú principal pasa de ~31 a ~43 imágenes/s y el de Duelo de ~28 a ~45 en la consola.
+- 🚧 Las peleas de **Tag Team** (2 contra 2) van a 13–24 imágenes/s y algunos escenarios grandes también bajan: es lo próximo que se optimiza.
 - 💿 Solo la versión **B14 Rev2 LATINO** del disco.
 
 ---

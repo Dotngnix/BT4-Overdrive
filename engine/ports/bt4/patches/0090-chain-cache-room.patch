@@ -1,0 +1,114 @@
+WiiU-PORT-LAB: A model that finds no room in a list's share of the chain cache's ring is tried again
+Four lists without room gave a chain up for good. The report says why chains are walked: not looked at, given up on, other things, too many batches, no room.
+
+--- a/port/src/gs/gs_core.c
++++ b/port/src/gs/gs_core.c
+@@ -4746,11 +4746,13 @@
+ } CcEnt;
+ #define CC_SLOTS 4096
+ static CcEnt sCcTab[CC_SLOTS];
++static unsigned sCcOver[2], sCcOverQw, sCcWhy[3]; /* chains walked: too long to look at, given up on; their quadwords; not recorded: other things, too many batches, no room */
+ static unsigned sCcHit, sCcRecs, sCcRecBad, sCcStale, sCcFpBad, sCcLists, sCcCheckBad, sCcSkipQw;
+ extern unsigned GsVu1_ProgSize(void);
+ extern uint32_t GsVu1_CcState(void);
+ extern int GsVu1_CcBegin(void);
+ extern int GsVu1_CcEnd(void **events, uint32_t *poolFirst, uint32_t *cycle);
++extern int GsVu1_CcWhy(void);
+ extern int GsVu1_CcFresh(uint32_t poolFirst);
+ extern void GsVu1_CcFrame(void);
+ extern void GsVu1_CcReplay(const void *events, int n, uint32_t cycle);
+@@ -4877,6 +4879,7 @@
+     }
+     end = cc_scan(fz, at, used, &fp, &nblk, &qw);
+     if (end == 0) {
++        sCcOver[0]++;
+         return 0;
+     }
+     prog = GsVu1_ProgSize();
+@@ -4902,6 +4905,8 @@
+         e->fails = 0;
+     }
+     if (e != NULL && e->fails >= 4) {
++        sCcOver[1]++;
++        sCcOverQw += qw;
+         return 0;
+     }
+     if (!GsVu1_CcBegin()) {
+@@ -4935,7 +4940,9 @@
+             e->full = cc_check() ? cc_full(fz, at, end) : 0;
+             sCcRecs++;
+         } else {
+-            e->fails++;
++            int why = GsVu1_CcWhy();
++            sCcWhy[why & 2 ? 1 : why & 1 ? 0 : 2]++;
++            e->fails += why != 4; /* (no room in this list's share of the ring: tried again in the next one) */
+             sCcRecBad++;
+         }
+     }
+@@ -4961,6 +4968,11 @@
+             fprintf(stderr, "chain cache: %u chains (%u KB) a list not copied at the hand-over\n", sFzNoCopy / 60, sFzNoCopyQw / 60 / 64);
+             sFzNoCopy = sFzNoCopyQw = 0;
+         }
++        if (sCcOver[0] + sCcOver[1] + sCcRecBad != 0) {
++            fprintf(stderr, "chain cache: walked in 60 lists: %u chains not looked at, %u given up on (%u KB a list); not recorded: %u do other things, %u have too many batches, %u had no room\n",
++                    sCcOver[0], sCcOver[1], sCcOverQw / 60 / 64, sCcWhy[0], sCcWhy[1], sCcWhy[2]);
++        }
++        sCcOver[0] = sCcOver[1] = sCcOverQw = sCcWhy[0] = sCcWhy[1] = sCcWhy[2] = 0;
+         sCcHit = sCcRecs = sCcRecBad = sCcFpBad = sCcStale = sCcSkipQw = 0;
+     }
+ }
+--- a/port/src/gs/gs_vu1.c
++++ b/port/src/gs/gs_vu1.c
+@@ -169,7 +169,7 @@
+    array are gone; a list that is not drawn only flips the double buffer, as it did after the unpacks. A chain that
+    does anything else (other VIF registers, a GIF packet of its own, a program the shader versions do not serve, an
+    interpreted batch) is not recorded. */
+-static int sCcRec, sCcBad, sCcGot;
++static int sCcRec, sCcBad, sCcGot; /* (sCcBad: 1 the chain does something else, 2 more batches than CC_EV_MAX, 4 no room in this list's share of the ring) */
+ static int sP4Batches; /* (program 4's MSCNTs since the last MSCALF) */
+ extern int VuOut_Watched(void); /* gs_core.c */
+ /* (a program starts: the double buffer turns) */
+@@ -199,7 +199,7 @@
+         return;
+     }
+     if (sCcGot || sCcN == CC_EV_MAX || hdr > CC_HDR_MAX) {
+-        sCcBad = 1;
++        sCcBad |= sCcN == CC_EV_MAX ? 2 : 1;
+         return;
+     }
+     sCcGot = 1;
+@@ -211,7 +211,7 @@
+         }
+     }
+     if (count > 4096 || sPoolFrameUsed + count > sPoolCap / 8) { /* (a frame's share of the ring: see Port_VuPool) */
+-        sCcBad = 1;
++        sCcBad |= count > 4096 ? 1 : 4;
+         return;
+     }
+     at = sPoolHead % sPoolCap;
+@@ -220,7 +220,7 @@
+         sPoolFrameUsed += sPoolCap - at;
+         at = 0;
+         if (sPoolFrameUsed + count > sPoolCap / 8) {
+-            sCcBad = 1;
++            sCcBad |= 4;
+             return;
+         }
+     }
+@@ -244,7 +244,7 @@
+ static void cc_none(void) {
+     if (sCcRec) {
+         if (sCcGot || sCcN == CC_EV_MAX) {
+-            sCcBad = 1;
++            sCcBad |= sCcN == CC_EV_MAX ? 2 : 1;
+             return;
+         }
+         sCcGot = 1;
+@@ -268,6 +268,7 @@
+     sCcStartWl = vu.wl;
+     return 1;
+ }
++int GsVu1_CcWhy(void) { return sCcBad; } /* (after GsVu1_CcEnd's -1) */
+ void GsVu1_CcSpoil(void) { sCcBad |= sCcRec; }
+ /* (the recording ends: the events and the ring's position of the first vertex, for gs_core.c to keep; the number
+    of events, or -1 when the chain cannot be replayed) */

@@ -44,7 +44,7 @@ int gx2rt_tex_upload(uint32_t tex, uint32_t w, uint32_t h, const void *rgba); /*
 void gx2rt_tex_free(uint32_t tex);
 int gx2rt_tex_slots_left(void);
 
-void gx2rt_frame_begin(void);                     /* frees what the last frame no longer uses */
+void gx2rt_frame_begin(void);                     /* a new picture: its own copy of the streams */
 void *gx2rt_stream(int which, uint32_t bytes);    /* writable GPU memory for this frame, NULL if out of memory */
 void gx2rt_stream_done(int which, uint32_t bytes);
 /* the same for a stream of `count` slots of `stride` bytes of which only the first `used` were written: only those
@@ -75,6 +75,12 @@ void gx2rt_copy_aux(int target, int toDate, int x, int y, int w, int h);
 int gx2rt_fb_upload(int k, const void *rgba);     /* a 1024 x 1024 RGBA8 picture of GS memory (frame buffer k) */
 void gx2rt_fb_blit(int k, int target);
 void gx2rt_present(int target, int pageAspectMilli); /* the target's 512 x 448 picture to the TV and the GamePad */
+int gx2rt_marks_on(void); /* BT4_GPU_MARKS: the GPU's own time by kind of draw */
+void gx2rt_mark(int kind);
+void gx2rt_flush_slots(const void *p, uint32_t count, uint32_t stride, uint32_t used); /* (any core) */
+void gx2rt_flush_range(const void *p, uint32_t bytes);                                  /* (any core) */
+void gx2rt_stream_gpu(int which, uint32_t bytes); /* a stream flushed so: its length, and the GPU's caches */
+void gx2rt_frame_retire(void);                    /* after it: waits for the picture before the one presented */
 int gx2rt_read(int target, uint8_t *rgba, int scaleMilli); /* its picture as 512 x 448 RGBA bytes, top row first */
 void gx2rt_target_copy(int src, int dst);
 uint32_t gx2rt_drain(void);                      /* BT4_GPU_PROF: waits for the GPU, us waited */

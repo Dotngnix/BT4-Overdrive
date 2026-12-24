@@ -1,0 +1,145 @@
+WiiU-PORT-LAB: A texture with an upload pending is decoded from its own blocks, read out of the upload
+BT4_TEX_PEND (on unless 0; 2: compared with GS memory): writing the whole upload first was 2.6 of the 3.7 ms of each texture made in story script 22.
+
+--- a/port/src/gs/gs_core.c
++++ b/port/src/gs/gs_core.c
+@@ -591,6 +591,42 @@
+     return 1;
+ }
+ 
++/* WiiU-PORT-LAB: the same row out of the texture's own blocks (gs_draw.c tex_gather: Gs_BlockRead's, 64 words each, `across` of
++   them a row of blocks), for the same three formats */
++void Gs_BlocksRow(const uint32_t *blocks, uint32_t across, uint32_t psm, uint32_t y, uint32_t tw, uint32_t *out) {
++    uint32_t x, k, run = psm == 0x14 ? 32 : psm == 0x13 ? 16 : 8, high = psm == 0x00 ? 8 : 16;
++    const uint32_t *b = blocks + (y / high) * across * 64;
++    for (x = 0; x < tw; x += run, b += 64) {
++        uint32_t n = tw - x < run ? tw - x : run;
++        if (psm == 0x14) {
++            const uint16_t *c = sCol4[y & 15];
++            for (k = 0; k < n; k++) {
++                out[x + k] = (b[c[k] >> 3] >> ((c[k] & 7) * 4)) & 0xF;
++            }
++        } else if (psm == 0x13) {
++            const uint8_t *c = sCol8[y & 15];
++            for (k = 0; k < n; k++) {
++                out[x + k] = (b[c[k] >> 2] >> ((c[k] & 3) * 8)) & 0xFF;
++            }
++        } else {
++            const uint8_t *c = kCol32[y & 7];
++            for (k = 0; k < n; k++) {
++                out[x + k] = b[c[k]];
++            }
++        }
++    }
++}
++/* is any upload pending on pages first..first + count? */
++int Gs_PendOn(uint32_t first, uint32_t count) {
++    uint32_t i;
++    for (i = 0; sPendN != 0 && i <= count && i < 512; i++) {
++        if (sPendCnt[(first + i) & 511] != 0) {
++            return 1;
++        }
++    }
++    return 0;
++}
++
+ /* WiiU-PORT-LAB: n pixels of row y from x of a 32-bit (PSMCT32) buffer, alpha forced to 0xFF (bytes R G B A in
+    memory): what the GPU back ends read back for a picture the game uploaded into a display buffer (a movie frame).
+    The same addresses as vram_rw; two pixels at a time, as the PSMCT32 upload in transfer_data (pixels x and x + 1, x
+--- a/port/src/gs/gs_draw.c
++++ b/port/src/gs/gs_draw.c
+@@ -1195,7 +1195,45 @@
+     uint32_t tbp, tbw, psm, bits, tw, th;
+     const uint32_t *lut; /* a palette's colours by index (bits <= 8) */
+     uint32_t *px;
++    const uint32_t *blocks; /* WiiU-PORT-LAB: its blocks, read out already (tex_gather); NULL: in GS memory */
++    uint32_t across;        /* (how many of them a row) */
+ } TexDecode;
++extern void Gs_BlocksRow(const uint32_t *blocks, uint32_t across, uint32_t psm, uint32_t y, uint32_t tw, uint32_t *out);
++extern int Gs_PendOn(uint32_t firstPage, uint32_t count);
++extern uint32_t Gs_BlockNum(uint32_t bp, uint32_t bw, uint32_t psm, uint32_t x, uint32_t y);
++extern const uint8_t *Gs_BlockRead(uint32_t block, uint32_t *tmp);
++
++/* WiiU-PORT-LAB: BT4_TEX_PEND (on unless =0): a texture with an upload pending on its pages is decoded from its own blocks, read
++   out of the upload (as tex_raw_key does), at most 64 KB of them. Writing the whole upload into GS memory first was 2.6 of the
++   3.7 ms of each texture made in story script 22 (two fighter textures whose palette changes every picture), and the game then
++   sent it all again. =2: decoded from GS memory too and compared (err.txt). */
++static int tex_pend_mode(void) {
++    static int mode = -1;
++    if (mode < 0) {
++        mode = getenv("BT4_TEX_PEND") != NULL ? atoi(getenv("BT4_TEX_PEND")) : 1;
++    }
++    return mode;
++}
++static int tex_gather(TexDecode *d, uint32_t pages) {
++    static uint32_t store[256 * 64] __attribute__((aligned(32)));
++    uint32_t bw = d->psm == 0x14 ? 32 : d->psm == 0x13 ? 16 : 8, bh = d->psm == 0x00 ? 8 : 16, x, y, *o = store;
++    uint32_t across = (d->tw + bw - 1) / bw;
++    if ((d->psm != 0x00 && d->psm != 0x13 && d->psm != 0x14) || tex_pend_mode() == 0 || (d->tbw ? d->tbw : 1) * 64 < d->tw ||
++        across * ((d->th + bh - 1) / bh) > 256 || !Gs_PendOn(d->tbp / 32, pages)) {
++        return 0;
++    }
++    for (y = 0; y < d->th; y += bh) {
++        for (x = 0; x < d->tw; x += bw, o += 64) {
++            const uint8_t *b = Gs_BlockRead(Gs_BlockNum(d->tbp, d->tbw, d->psm, x, y), o);
++            if (b != (const uint8_t *)o) {
++                memcpy(o, b, 256);
++            }
++        }
++    }
++    d->blocks = store;
++    d->across = across;
++    return 1;
++}
+ 
+ static void tex_decode_rows(const TexDecode *d, uint32_t y0, uint32_t y1) {
+     uint32_t x, y;
+@@ -1205,13 +1243,15 @@
+     if (check < 0) {
+         check = getenv("BT4_DECODE_CHECK") != NULL && atoi(getenv("BT4_DECODE_CHECK")) != 0;
+     }
+-    if (getenv("BT4_DECODE_ROWS") == NULL || atoi(getenv("BT4_DECODE_ROWS")) != 0) {
++    if (d->blocks != NULL || getenv("BT4_DECODE_ROWS") == NULL || atoi(getenv("BT4_DECODE_ROWS")) != 0) {
+         for (y = y0; y < y1; y++) {
+             uint32_t *row = &d->px[y * d->tw];
+-            if (!Gs_VramReadRow(d->tbp, d->tbw, d->psm, y, d->tw, row)) {
++            if (d->blocks != NULL) {
++                Gs_BlocksRow(d->blocks, d->across, d->psm, y, d->tw, row);
++            } else if (!Gs_VramReadRow(d->tbp, d->tbw, d->psm, y, d->tw, row)) {
+                 break;
+             }
+-            if (check) {
++            if (check && d->blocks == NULL) {
+                 static unsigned rows, bad;
+                 for (x = 0; x < d->tw && row[x] == Gs_VramRead(d->tbp, d->tbw, d->psm, x, y); x++) {
+                 }
+@@ -1750,12 +1790,27 @@
+             }
+         }
+         if (px != NULL) {
+-            TexDecode d = {tbp, tbw, psm, bits, tw, th, lut, px};
++            TexDecode d = {tbp, tbw, psm, bits, tw, th, lut, px, NULL, 0};
++            int gathered = tex_gather(&d, pages);
+             uint64_t dc0 = gpu_now();
+-            Gs_VramSync(tbp / 32, pages); /* (the decoding threads only read GS memory) */
++            if (!gathered) Gs_VramSync(tbp / 32, pages); /* (the decoding threads only read GS memory) */
+             sRsSyncNs = gpu_now() - dc0;
+             tex_decode(&d);
+             sRsDecodeNs = gpu_now() - dc0;
++            if (gathered && tex_pend_mode() == 2) {
++                static unsigned n, bad;
++                uint32_t *ref = malloc((size_t)tw * th * 4);
++                if (ref != NULL) {
++                    TexDecode r = {tbp, tbw, psm, bits, tw, th, lut, ref, NULL, 0};
++                    Gs_VramSync(tbp / 32, pages);
++                    tex_decode(&r);
++                    bad += memcmp(ref, px, (size_t)tw * th * 4) != 0;
++                    free(ref);
++                    if ((++n & 63) == 0 || bad == 1) {
++                        fprintf(stderr, "textures from pending uploads: %u checked, %u differed\n", n, bad);
++                    }
++                }
++            }
+             {   /* its alpha-weighted hue: at most 64 samples, only when this texture is decoded */
+                 double sr = 0.0, sg = 0.0, sb = 0.0, sa = 0.0;
+                 uint32_t n, step = (tw * th + 63) / 64;

@@ -99,6 +99,7 @@ static void data_root(void)
        lettering redrawn sharp; BT3_FONT_DEFAULT=0 in an env.txt keeps the disc's own) */
     setenv("BT3_FONTS", "fs:/vol/content/fonts", 0);
     setenv("BT3_FONT_DEFAULT", "1", 0);
+    setenv("BT4_MOVE_BLUR", "0", 0); /* the scenery's blur while the view turns or moves fast: off (asked for by the user) */
     sPakArchives = pakrt_install(getenv("BT3_DATA")); /* the archives packed by make-pak.py, if they are (pak_rt.c) */
 }
 #define GAME_STACK (8u << 20)
@@ -613,6 +614,49 @@ static volatile int sGameDone;
    hung in its root process ("ROOT: Issuing reboot"). Set here at an exit and by gx2_rt.c proc_point. */
 volatile int gWplHold;
 
+/* ---- the flight recorder ---------------------------------------------------------------------------------
+   What each core was doing, always on: the last FR_N marks of each core (time, a name of four letters, two values),
+   printed at a fault, a stall and for BT4_WATCH_TEST; wiiu/tools/report.py puts the three cores in one line of time.
+   A mark is a few stores; the marks are per list, picture and phase, never per draw (the draw being sent is told by
+   gx2rt_state_print). Names: PHAS a phase of the game's frame (Port_Phase's number, frame), LST+ / LST- a list
+   run by the render thread (frame, draws), GX2 a step of gx2_rt.c (its name's address), HLP+ / HLP- a job of the
+   core-0 helper (kind, size). */
+#define FR_N 128u
+typedef struct { uint32_t tick, name, a, b; } FrMark;
+static FrMark sFr[3][FR_N];
+static volatile uint32_t sFrPos[3];
+void wpl_fr(uint32_t name, uint32_t a, uint32_t b)
+{
+    uint32_t c = OSGetCoreId(), i;
+    if (c > 2) return;
+    i = sFrPos[c]++ & (FR_N - 1);
+    sFr[c][i].tick = (uint32_t)OSGetTick();
+    sFr[c][i].name = name, sFr[c][i].a = a, sFr[c][i].b = b;
+}
+static void fr_dump(const char *why)
+{
+    uint32_t now = (uint32_t)OSGetTick(), c, k;
+    extern void gx2rt_state_print(void);
+    printf("BT4 FR: %s, build %s; the last marks of each core (us before now)\n", why,
+           getenv("BT4_BUILD_ID") != NULL ? getenv("BT4_BUILD_ID") : "?");
+    for (c = 0; c < 3; c++) {
+        uint32_t end = sFrPos[c], n = end < FR_N ? end : FR_N;
+        for (k = end - n; k != end; k++) {
+            FrMark m = sFr[c][k & (FR_N - 1)];
+            char t[5] = {(char)(m.name >> 24), (char)(m.name >> 16), (char)(m.name >> 8), (char)m.name, 0};
+            if (m.name == 0x47583220u) { /* "GX2 ": the step's name */
+                printf("BT4 FR core %u: -%u us GX2 %s %u\n", (unsigned)c, (unsigned)OSTicksToMicroseconds((uint32_t)(now - m.tick)),
+                       (const char *)(uintptr_t)m.a, (unsigned)m.b);
+            } else {
+                printf("BT4 FR core %u: -%u us %s %u %u\n", (unsigned)c, (unsigned)OSTicksToMicroseconds((uint32_t)(now - m.tick)), t,
+                       (unsigned)m.a, (unsigned)m.b);
+            }
+        }
+    }
+    gx2rt_state_print();
+    printf("BT4 FR: end\n");
+}
+
 /* one thread's registers and return addresses. Not suspended (the eighth console run's log stopped at the first
    dump, which suspended the threads): a thread that waits (state 4) has its registers saved in its context; for a
    running one (state 2) they are those of its last switch. Each line goes onto the card at once. */
@@ -642,6 +686,7 @@ static void dump_game_thread(unsigned vblanks)
     printf("BT4 Wii U watchdog: no vblank for %d s (at %u); dump_game_thread at %08X (to match the ELF)\n",
            WATCH_SECONDS, vblanks, (unsigned)(uintptr_t)dump_game_thread);
     wpl_log_sync();
+    fr_dump("no vblank");
     dump_thread(&sGame, "game thread");
     for (k = 0; k < PINNED_MAX; k++) {
         Pinned *p = sPinned[k];
@@ -1060,6 +1105,7 @@ static void crash_park(void)
         printf(" %08X", (unsigned)sCrashStack[i]);
     }
     printf("\n");
+    fr_dump("exception");
     fflush(stdout);
     SYSLaunchMenu();
     for (;;) {
@@ -1327,6 +1373,9 @@ static int watchdog(int argc, void *argv)
         if (stallExit != 0 && !exitAsked && (still >= stallExit || noPicture >= stallExit)) {
             exitAsked = 1;
             OSReport("BT4 Wii U: STALL\n");
+            if (still < stallExit) { /* (no picture, the game going on: not dumped above) */
+                dump_game_thread(__builtin_bswap32(gPortVBlanks));
+            }
             printf("BT4 Wii U: STALL: %s for %u s: exit asked for\n", still >= stallExit ? "vblanks still" : "no picture",
                    still >= stallExit ? still : noPicture);
             fflush(stdout);
@@ -1378,6 +1427,7 @@ int __wrap_main(int argc, char **argv)
     printf("BT4 Wii U: window 0x%08X, game block %p (%u MB)\n", wpl_window, (void *)sBlock,
            (unsigned)((WPL_WIIU_GAME_HI - WPL_WIIU_GAME_LO) >> 20));
     env_file();
+    printf("BT4 Wii U: build %s\n", getenv("BT4_BUILD_ID") != NULL ? getenv("BT4_BUILD_ID") : "?");
     if (getenv("BT4_MEMBENCH") != NULL && atoi(getenv("BT4_MEMBENCH")) != 0) {
         mem_bench();
     }
@@ -1417,6 +1467,9 @@ int __wrap_main(int argc, char **argv)
     /* two list slots (gs_core.c): the game's next tick goes on while a drawn list (~60 ms) is drawn; the list copied
        whole at the hand-over. Console A/B: fight 40.1 -> 41.9 vblanks/s, 9.1 -> 10.05 pictures/s. =0: one slot */
     env_default("BT4_LIST_AHEAD", "1");
+    /* the pad read does not wait for the render thread's last list (plat_stub.c scePad2Read): 22-33 ms on most ticks that
+       were on time. Heavy demo: game frames over 40 ms 240 -> 39. =1: as on a PC */
+    env_default("BT4_PAD_LIST_WAIT", "0");
     env_default("BT3_SCALE", "1");
     /* The menus as the PC port shows them on a 16:9 screen: its widescreen menu layout (backdrops across the
        width, 2D at its true shape) at twice the console's resolution. Fights are 16:9 too, at BT3_SCALE (measured

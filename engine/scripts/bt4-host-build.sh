@@ -29,6 +29,7 @@ if [ ! -x "$R/usr/lib/llvm-22/bin/clang" ]; then
     done)
     for f in "$DEPS"/debs/*.deb; do dpkg-deb -x "$f" "$R"; done
     ln -sf pkgconf "$R/usr/bin/pkg-config"
+    ln -sf libclang-22.so.1 "$R/usr/lib/x86_64-linux-gnu/libclang-22.so" # (the name python3-clang-22 looks for)
     sed -i 's/^Requires.private:.*/Requires.private:/' "$R/usr/lib/x86_64-linux-gnu/pkgconfig/sdl3.pc"
 fi
 # the decomp's link.py parses linker messages in English (a localized ld gives "0 stubs; link FAILED")

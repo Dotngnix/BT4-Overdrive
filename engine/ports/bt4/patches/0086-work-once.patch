@@ -1,0 +1,596 @@
+WiiU-PORT-LAB: Work done once in a fight's lists: vertex program batches with the header of the one before
+join its draw or repeat its layers (BT4_VU_RUN), 2D draw state remembered (BT4_DS_2D), small palettes read
+from the pending upload that holds them (BT4_CLUT_PEND), the movement blur's switch (BT4_MOVE_BLUR), the
+timeline handed to the flight recorder (Port_TL -> wpl_fr).
+
+--- a/port/src/gs/gs_core.c
++++ b/port/src/gs/gs_core.c
+@@ -400,6 +400,68 @@
+     return -2;
+ }
+ 
++/* WiiU-PORT-LAB: BT4_CLUT_PEND (on unless =0): the 16 colours of a palette (8 x 2 pixels at the start of block `block`,
++   32-bit) taken from the pending upload that owns the block, wherever in that upload the block is. The game sends its
++   palettes together, in uploads of 4 KB or more, and uses them one by one with another base and width (pend_read
++   takes only the same ones): telling a palette from another by its colours wrote the whole upload each time, 7 % of
++   the render thread in the story fights, to be sent anew in the next list. 0: not so, to be read from GS memory.
++   =2: compared with GS memory, which writes the upload (err.txt). */
++int Gs_PendClut16(uint32_t block, uint32_t *out) {
++    static int mode = -1;
++    static uint8_t col[32], row[32]; /* (a page's block numbers back to the block's place) */
++    static unsigned sTaken, sBad, sNot[3]; /* (not taken: another format, a buffer that wraps, not wholly there) */
++    const GsPend *r;
++    const uint8_t *src;
++    uint32_t rel, bw, x, y, i;
++    int k, why = -1;
++    if (mode < 0) {
++        mode = getenv("BT4_CLUT_PEND") != NULL ? atoi(getenv("BT4_CLUT_PEND")) : 1;
++        for (y = 0; y < 4; y++) {
++            for (x = 0; x < 8; x++) {
++                col[kBlock32[y][x]] = (uint8_t)x;
++                row[kBlock32[y][x]] = (uint8_t)y;
++            }
++        }
++    }
++    block &= 0x3FFF;
++    if (mode == 0 || sPendN == 0 || sOwner[block] == 0 || (k = pend_find(sOwner[block])) < 0) {
++        return 0;
++    }
++    r = &sPend[k];
++    bw = r->dbw ? r->dbw : 1;
++    rel = (block - r->dbp) & 0x3FFF;
++    x = (rel >> 5) % bw * 64 + col[rel & 31] * 8u;
++    y = (rel >> 5) / bw * 32 + row[rel & 31] * 8u;
++    if (r->dpsm != 0x00) {
++        why = 0;
++    } else if (r->tx + r->tw > bw * 64) { /* (a block could be written twice) */
++        why = 1;
++    } else if (x < r->tx || y < r->ty || x + 8 > r->tx + r->tw || y + 2 > r->ty + r->th) {
++        why = 2;
++    }
++    if (why < 0) {
++        src = (r->blob ? r->blob->data : r->src) + ((y - r->ty) * r->tw + (x - r->tx)) * 4;
++        memcpy(out, src, 32);
++        memcpy(out + 8, src + r->tw * 4, 32);
++    }
++    if (mode == 2) {
++        if (why >= 0) {
++            sNot[why]++;
++        } else {
++            int bad = 0;
++            for (i = 0; i < 16; i++) { /* (the first read writes the upload: read last) */
++                bad |= vram_rw(block, 1, 0x00, i & 7, i >> 3, 0, 0) != out[i];
++            }
++            sBad += (unsigned)bad;
++            sTaken++;
++        }
++        if (((sTaken + sNot[0] + sNot[1] + sNot[2]) & 0xFFF) == 0) {
++            fprintf(stderr, "pending palettes: %u taken, %u differed; not taken: %u another format, %u wraps, %u in part\n", sTaken, sBad, sNot[0], sNot[1], sNot[2]);
++        }
++    }
++    return why < 0;
++}
++
+ uint32_t Gs_VramRead(uint32_t bp, uint32_t bw, uint32_t psm, uint32_t x, uint32_t y) {
+     if (sPendN != 0) {
+         int64_t v;
+@@ -2442,6 +2504,7 @@
+     }
+     return sCpOn;
+ }
++void Port_TL(int id, int arg);
+ /* (the helper on core 0: a copy job, if one is there; 1 when one was run) */
+ static int fzasync_run(void) {
+     extern int Port_DmaCopy(void *dst, const void *src, uint32_t span) __attribute__((weak));
+@@ -2466,6 +2529,7 @@
+     sCpJob.valid = 0;
+     pthread_mutex_unlock(&sPreLock);
+     e = sCp;
++    Port_TL(40, (int)n);
+     for (i = 0; i < n; i++) {
+         if (Port_DmaCopy == NULL || !Port_DmaCopy(fz + e[i].dst, e[i].src, e[i].span)) {
+             memcpy(fz + e[i].dst, e[i].src, e[i].span);
+@@ -2480,6 +2544,7 @@
+             sCpBad += Port_Hash64(fz + e[i].dst, e[i].span) != e[i].h;
+         }
+     }
++    Port_TL(41, (int)seq);
+     pthread_mutex_lock(&sPreLock);
+     sCpDone = seq;
+     pthread_cond_broadcast(&sCpCond);
+@@ -2948,6 +3013,7 @@
+ #define VR_PAY(h) ((uint8_t *)(h) + sizeof(VrHead))
+ #define VR_RND(n) (((uint32_t)(n) + sizeof(VrHead) + 15u) & ~15u)
+ 
++int VuOut_Watched(void) { return sVrRec || vh_on(); } /* (each call recorded or hashed: none may be left out) */
+ void VuOut_Gif(const void *p, uint32_t qwc) {
+     if (sVrRec) {
+         uint32_t n = VR_RND(qwc * 16);
+@@ -3402,6 +3468,12 @@
+ void Port_TL(int id, int arg) {
+     uint64_t t;
+     uint32_t k;
++    {   /* the Wii U's flight recorder (wiiu/wiiu_main.c), always on: what each core did last, for a fault or a stall */
++        extern void wpl_fr(uint32_t name, uint32_t a, uint32_t b) __attribute__((weak));
++        if (wpl_fr != NULL) {
++            wpl_fr(0x544C2020u, (uint32_t)id, (uint32_t)arg); /* "TL  " */
++        }
++    }
+     if (sTlState == 0) {
+         const char *e = getenv("BT4_TIMELINE");
+         if (e == NULL || atoi(e) <= 0) {
+--- a/port/src/gs/gs_draw.c
++++ b/port/src/gs/gs_draw.c
+@@ -511,6 +511,11 @@
+     } else if (cpsm == 0x00) { /* WiiU-PORT-LAB: a row at a time (Gs_VramReadRow: the same values; per entry it was ~2.5 % of
+                            the render thread in the console's drawn lists) */
+         uint32_t row[16], w = count == 16 ? 8 : 16, y, x;
++        if (count == 16 && Gs_PendClut16(cbp, row)) {
++            for (x = 0; x < 16; x++) { /* (the two rows of eight, in the same order) */
++                h = (h ^ row[x]) * 16777619u;
++            }
++        } else
+         for (y = 0; y < count / w; y++) {
+             Gs_VramReadRow(cbp, 1, cpsm, y, w, row);
+             for (x = 0; x < w; x++) {
+@@ -2476,6 +2481,19 @@
+     }
+ }
+ 
++/* WiiU-PORT-LAB: BT4_DS_2D (on unless =0): the same for a primitive of a GIF packet (a sprite, a 2D triangle) that comes right
++   after another with the same registers: the rows of a text or of tiles, ~400 a list in the story fights, each looking
++   its texture up again. Any other draw, marker or texture made in between forgets it. =2: each reuse is checked. */
++static struct {
++    int valid, ctx, topo, sprite, menu, toon, glow, whole, texN;
++    int src; /* the buffer on the texture's page, -1 none */
++    unsigned frame, fx;
++    uint32_t vramGen;
++    uint64_t r[11];
++    GsDraw d;
++    float us, vs;
++    Tex *last; /* (sLast after it) */
++} sDs2d;
+ unsigned gRsDsCalls, gRsDsFull; /* (BT4_RENDER_STATS: draw_state's calls, those not answered from the memo) */
+ uint64_t gRsDsFullNs;
+ static int draw_state_full_timed(int ctx, int topo, int sprite, int vu, GsDraw *d, float *us, float *vs) {
+@@ -2537,6 +2555,57 @@
+     return on;
+ }
+ 
++static int draw_state_2d(int ctx, int topo, int sprite, int vu, GsDraw *d, float *us, float *vs) {
++    static int mode = -1;
++    const uint64_t r[11] = {gGs.prim, gGs.tex0[ctx], gGs.tex1[ctx], gGs.clamp[ctx], gGs.scissor[ctx], gGs.alpha[ctx],
++                            gGs.test[ctx], gGs.frame[ctx], gGs.zbuf[ctx], gGs.fba[ctx], gGs.texa};
++    unsigned fx = gsFxOff ^ (unsigned)gsSharpBlur << 31;
++    int ok, texN;
++    if (mode < 0) {
++        mode = getenv("BT4_DS_2D") != NULL ? atoi(getenv("BT4_DS_2D")) : 1;
++    }
++    if (mode != 0 && vu == 0 && sDs2d.valid && sDs2d.ctx == ctx && sDs2d.topo == topo && sDs2d.sprite == sprite && sDs2d.frame == gGsFrame &&
++        sDs2d.vramGen == gGsVramGen && sDs2d.texN == gsTexCount && sDs2d.menu == gPortMenuMode && sDs2d.toon == sToonWanted &&
++        sDs2d.glow == sInGlowChain && sDs2d.fx == fx && words_equal(sDs2d.r, r, sizeof r) &&
++        !target_has_image(sDs2d.src, 0, r[1])) { /* (the first draw into a buffer makes a texture on its page be read as the buffer) */
++        if (mode == 2) {
++            static unsigned checked, bad;
++            ok = draw_state_full(ctx, topo, sprite, vu, d, us, vs);
++            if (!ok || memcmp(d, &sDs2d.d, sizeof *d) != 0 || *us != sDs2d.us || *vs != sDs2d.vs || sLast != sDs2d.last || sWholeFrame != sDs2d.whole) {
++                if (bad++ < 8) {
++                    fprintf(stderr, "draw_state 2D memo: differs: drawn %d, texture %u was %u, a buffer %d was %d, pipeline %d was %d, target %d was %d, entry %d, whole %d, prim %03X tex0 %08X%08X frame %08X\n",
++                            ok, (unsigned)d->tex, (unsigned)sDs2d.d.tex, (int)d->tex_is_target, (int)sDs2d.d.tex_is_target, (int)d->pipeline, (int)sDs2d.d.pipeline,
++                            (int)d->target, (int)sDs2d.d.target, sLast != sDs2d.last, sWholeFrame != sDs2d.whole, (unsigned)r[0], (unsigned)(r[1] >> 32), (unsigned)r[1], (unsigned)r[7]);
++                }
++            }
++            if ((++checked & 0x3FFF) == 0) {
++                fprintf(stderr, "draw_state 2D memo: %u reuses checked, %u differed\n", checked, bad);
++            }
++        }
++        words_copy(d, &sDs2d.d, sizeof *d);
++        *us = sDs2d.us;
++        *vs = sDs2d.vs;
++        sLast = sDs2d.last;
++        sWholeFrame = sDs2d.whole;
++        return 1;
++    }
++    texN = gsTexCount;
++    ok = draw_state_full(ctx, topo, sprite, vu, d, us, vs);
++    /* (not a buffer read as a texture, which the draws change, nor the cross-fade's or a picture with a life of its own,
++       TBO; nor when a texture was made: the first of a text loads its font, which changes the key it is found by) */
++    sDs2d.valid = mode != 0 && ok && vu == 0 && texN == gsTexCount && !d->tex_is_target && !sWholeFrame && !(((r[0] >> 4) & 1) && ((r[1] >> 20) & 0x3F) == TBO_PSM);
++    if (sDs2d.valid) {
++        sDs2d.ctx = ctx, sDs2d.topo = topo, sDs2d.sprite = sprite, sDs2d.menu = gPortMenuMode, sDs2d.toon = sToonWanted;
++        sDs2d.glow = sInGlowChain, sDs2d.whole = sWholeFrame, sDs2d.texN = gsTexCount, sDs2d.frame = gGsFrame, sDs2d.fx = fx;
++        sDs2d.vramGen = gGsVramGen;
++        sDs2d.src = ((r[0] >> 4) & 1) ? GsDraw_TargetGet((uint32_t)((r[1] & 0x3FFF) / 32), 0) : -1;
++        words_copy(sDs2d.r, r, sizeof r);
++        words_copy(&sDs2d.d, d, sizeof *d);
++        sDs2d.us = *us, sDs2d.vs = *vs, sDs2d.last = sLast;
++    }
++    return ok;
++}
++
+ /* WiiU-PORT-LAB: BT4_TRI_RUN (on unless =0): the triangles of a fight's effects. Each one worked the whole draw state
+    out again (draw_state_full: with the texture's look-up 15 % of the render thread in the story fights) only to be
+    joined to the draw before it. Remembered here after such a triangle: the registers its state came from, and where
+@@ -2571,8 +2640,9 @@
+     }
+     if (mode == 0 || vu == 0 || sprite) {
+         ds_forget();
+-        return draw_state_full(ctx, topo, sprite, vu, d, us, vs);
++        return draw_state_2d(ctx, topo, sprite, vu, d, us, vs);
+     }
++    sDs2d.valid = 0;
+     r[0] = gGs.prim; r[1] = gGs.tex0[ctx]; r[2] = gGs.tex1[ctx]; r[3] = gGs.clamp[ctx]; r[4] = gGs.scissor[ctx];
+     r[5] = gGs.alpha[ctx]; r[6] = gGs.test[ctx]; r[7] = gGs.frame[ctx]; r[8] = gGs.zbuf[ctx]; r[9] = gGs.fba[ctx];
+     r[10] = gGs.texa;
+@@ -3520,6 +3590,123 @@
+    (0..255 floats), texture coordinates, 48 bytes; the screen matrix is VU memory 0..3. */
+ extern int gVuPoolBase; /* (gs_vu1.c: the chain cache) */
+ 
++/* WiiU-PORT-LAB: a strip of `count` vertices from v0 as triangles at the end of gsVuIdx (GsGpu_DrawVu0, GsGpu_DrawVu4 and the
++   runs below had the same loop each) */
++static inline __attribute__((always_inline)) void vu_strip(uint32_t v0, uint32_t count) {
++    extern void Port_ClaimFresh(void *dst, uint32_t n) __attribute__((weak)); /* (wiiu/upload_rt.c) */
++    uint32_t *ix = &gsVuIdx[gsVuIdxCount], i;
++    if (Port_ClaimFresh != NULL) {
++        Port_ClaimFresh(ix, (count - 2) * 3 * 4); /* (the lines the triangles fill whole: not read first) */
++    }
++    for (i = 0; i + 2 < count; i++, ix += 3) {
++        ix[0] = v0 + i;
++        ix[1] = v0 + i + 1;
++        ix[2] = v0 + i + 2;
++    }
++    gsVuIdxCount += (count - 2) * 3;
++}
++
++/* WiiU-PORT-LAB: BT4_VU_RUN (on unless =0): the batches of a replayed chain (gs_vu1.c GsVu1_CcReplay). Of ~5000 a list in a
++   fight most have the registers and the constants of the batch before, yet each worked its draw state out, built 320
++   bytes of constants and compared both, to be joined to the draw before it (the stage, the flat shadows) or to be the
++   same two draws again (a fighter's two layers, one over the other, batch by batch). After a batch done the long way
++   GsGpu_VuRunEnd says whether the next one, if its header is the same, may be added by GsGpu_VuRunAdd: only its
++   indices are written; the two layers share them and the constants already there. =2: every batch is still done the
++   long way and compared with what the short way would have made (err.txt). */
++static struct { int layers; uint32_t draws, idx; } sVuRun;
++static int vu_run_mode(void) {
++    static int mode = -1;
++    if (mode < 0) {
++        mode = getenv("BT4_VU_RUN") != NULL ? atoi(getenv("BT4_VU_RUN")) : 1;
++    }
++    return mode;
++}
++int GsGpu_VuRunMode(void) { return vu_run_mode(); }
++void GsGpu_VuRunBegin(void) { /* (before a batch done the long way) */
++    sVuRun.draws = gsDrawCount;
++    sVuRun.idx = gsVuIdxCount;
++}
++int GsGpu_VuRunEnd(int layers, uint32_t count) { /* (after it) */
++    const GsDraw *l = gsDrawCount ? &gsDraws[gsDrawCount - 1] : NULL;
++    uint32_t tri = (count - 2) * 3;
++    sVuRun.layers = 0;
++    if (count < 3 || l == NULL || l->native || !l->vu || !l->pool || gsInterp > 0 || Mods_Look()->rim > 0 || l->first + l->count != gsVuIdxCount) {
++        return 0;
++    }
++    if (layers == 1) { /* one draw, new or joined: the batch's triangles are its last ones */
++        if (gsVuIdxCount != sVuRun.idx + tri || l->first > sVuRun.idx) {
++            return 0;
++        }
++    } else { /* two new draws, nothing between them (no copy of the alpha bytes) */
++        const GsDraw *a = l - 1;
++        if (gsDrawCount != sVuRun.draws + 2 || gsVuIdxCount != sVuRun.idx + 2 * tri || a->native || !a->vu || !a->pool || a->target != l->target ||
++            a->first != sVuRun.idx || l->first != sVuRun.idx + tri || a->misc[1] != 0.0f || l->misc[1] != 0.0f) {
++            return 0;
++        }
++    }
++    sVuRun.layers = layers;
++    return 1;
++}
++int GsGpu_VuRunAdd(uint32_t v0, uint32_t count) { /* (1: added; 0: no room, the long way tells) */
++    uint32_t first = gsVuIdxCount, tri = (count - 2) * 3;
++    if (sVuRun.layers == 0 || count < 3 || gsVuIdxCount + tri > MAX_VU_IDX || gsDrawCount + 2 >= MAX_DRAWS) {
++        return 0;
++    }
++    vu_strip(v0, count);
++    if (sVuRun.layers == 1) {
++        GsDraw *l = &gsDraws[gsDrawCount - 1];
++        l->count += tri;
++        gsTargets[l->target].draws++;
++    } else {
++        uint32_t n = gsDrawCount, k;
++        words_copy(&gsDraws[n], &gsDraws[n - 2], sizeof(GsDraw));
++        words_copy(&gsDraws[n + 1], &gsDraws[n - 1], sizeof(GsDraw));
++        gsDraws[n].first = gsDraws[n + 1].first = first;
++        gsDraws[n].count = gsDraws[n + 1].count = tri;
++        for (k = n; k < n + 2; k++) { /* (their constants are those of the draw they copy: gs_gx2.c draw_slot) */
++            if (gsDraws[k].params == 0) {
++                gsDraws[k].params = k - 2 + 1;
++            }
++        }
++        gsTargets[gsDraws[n].target].draws += 2;
++        gsDrawCount = n + 2;
++    }
++    return 1;
++}
++/* (=2: before the long way: what the short way would make; after it: is it that?) */
++void GsGpu_VuRunCheck(int after, uint32_t v0, uint32_t count) {
++    static GsDraw want[2];
++    static uint32_t n0, ix0, draws0;
++    static unsigned checked, bad;
++    uint32_t tri = (count - 2) * 3, k, i, nl = (uint32_t)sVuRun.layers;
++    if (!after) {
++        n0 = gsDrawCount;
++        ix0 = gsVuIdxCount;
++        draws0 = gsTargets[gsDraws[n0 - 1].target].draws;
++        for (k = 0; k < nl; k++) {
++            want[k] = gsDraws[n0 - nl + k];
++        }
++        return;
++    }
++    {
++        int ok = gsDrawCount == n0 + (nl == 2 ? 2 : 0) && gsVuIdxCount == ix0 + nl * tri && gsTargets[want[0].target].draws == draws0 + nl;
++        for (k = 0; ok && k < nl; k++) {
++            GsDraw got = gsDraws[gsDrawCount - nl + k];
++            ok = memcmp(&gsVuUni[got.uniform], &gsVuUni[want[k].uniform], VU0_UNIFORM_BYTES) == 0 &&
++                 (nl == 1 ? got.first == want[k].first && got.count == want[k].count + tri : got.count == tri);
++            for (i = 0; ok && i < tri; i++) {
++                ok = gsVuIdx[ix0 + k * tri + i] == v0 + i / 3 + i % 3;
++            }
++            got.first = want[k].first, got.count = want[k].count, got.uniform = want[k].uniform;
++            ok = ok && memcmp(&got, &want[k], sizeof got) == 0;
++        }
++        bad += !ok;
++        if ((++checked & 0xFFFF) == 0) {
++            fprintf(stderr, "vertex program runs: %u batches checked, %u differed\n", checked, bad);
++        }
++    }
++}
++
+ void GsGpu_DrawVu4(int ctx, const float *vertices, uint32_t count, const float *consts) {
+     if (GS_NO_PICTURE) { /* a frame that is only being re-run, or one that is skipped: nothing is drawn */
+         return;
+@@ -3545,20 +3732,7 @@
+     if (depth_frac()) { u.misc[2] = -u.misc[2]; }
+     d.vu = 2;
+     d.first = gsVuIdxCount;
+-    {   /* (locals: see GsGpu_DrawVu6) */
+-        uint32_t *ix = gsVuIdx, n = gsVuIdxCount, v0 = gVuPoolBase >= 0 ? (uint32_t)gVuPoolBase : gsVuVertCount;
+-        extern void Port_ClaimFresh(void *dst, uint32_t n) __attribute__((weak)); /* (wiiu/upload_rt.c) */
+-        if (Port_ClaimFresh != NULL) {
+-            Port_ClaimFresh(&ix[n], (count - 2) * 3 * 4); /* (the lines the triangles fill whole: not read first) */
+-        }
+-        for (i = 0; i + 2 < count; i++) { /* strip -> triangles */
+-            ix[n] = v0 + i;
+-            ix[n + 1] = v0 + i + 1;
+-            ix[n + 2] = v0 + i + 2;
+-            n += 3;
+-        }
+-        gsVuIdxCount = n;
+-    }
++    vu_strip(gVuPoolBase >= 0 ? (uint32_t)gVuPoolBase : gsVuVertCount, count); /* strip -> triangles */
+     d.count = gsVuIdxCount - d.first;
+     d.pool = gVuPoolBase >= 0;
+     if (!d.pool) {   /* WiiU-PORT-LAB: on the Wii U into the frame's array without reading its lines first (wiiu/upload_rt.c):
+@@ -3641,19 +3815,19 @@
+     u.light2[0] = consts[41]; u.light2[1] = consts[45]; u.light2[2] = consts[49]; u.light2[3] = consts[53];
+     d.vu = 1;
+     d.first = gsVuIdxCount;
+-    {   /* (locals: see GsGpu_DrawVu6) */
++    if (layer != 4) {
++        vu_strip(gVuPoolBase >= 0 ? (uint32_t)gVuPoolBase : gsVuVertCount, count); /* strip -> triangles */
++    } else { /* (locals: see GsGpu_DrawVu6) */
+         uint32_t *ix = gsVuIdx, n = gsVuIdxCount, v0 = gVuPoolBase >= 0 ? (uint32_t)gVuPoolBase : gsVuVertCount;
+         extern void Port_ClaimFresh(void *dst, uint32_t n) __attribute__((weak)); /* (wiiu/upload_rt.c) */
+         if (Port_ClaimFresh != NULL) {
+             Port_ClaimFresh(&ix[n], (count - 2) * 3 * 4); /* (the lines the triangles fill whole: not read first) */
+         }
+         for (i = 0; i + 2 < count; i++) { /* strip -> triangles */
+-            if (layer == 4) { /* debris: a flagged vertex does not complete a triangle */
+-                uint32_t flag;
+-                memcpy(&flag, &vertices[(i + 2) * 12 + 3], 4);
+-                if (flag & 0xFFFF) {
+-                    continue;
+-                }
++            uint32_t flag; /* debris: a flagged vertex does not complete a triangle */
++            memcpy(&flag, &vertices[(i + 2) * 12 + 3], 4);
++            if (flag & 0xFFFF) {
++                continue;
+             }
+             ix[n] = v0 + i;
+             ix[n + 1] = v0 + i + 1;
+@@ -3854,7 +4028,7 @@
+ static ThaState sTagRenderAnchors;
+ int Port_TagRenderAllyAnchor(int pane,int actor,float *x,float *y){return ThaGet(&sTagRenderAnchors,pane,actor,x,y);}
+ void GsGpu_Native(int effect) {
+-    sTriRun.valid = 0; /* (a marker: what follows may be drawn differently) */
++    sTriRun.valid = sDs2d.valid = 0; /* (a marker: what follows may be drawn differently) */
+     if (effect >= HUD_PLACEMENT_MARKER && effect < HUD_PLACEMENT_MARKER + HUD_PLACE_COUNT) {
+         sHudPlacement = effect - HUD_PLACEMENT_MARKER;
+         return;
+@@ -4323,6 +4497,10 @@
+       fprintf(stderr,"bt4: game profile=%s data=%s\n",Port_GameProfileEnglish()?"English":"Spanish",getenv("BT3_DATA")?getenv("BT3_DATA"):"gamedata"); }
+     gsWhite = sb->whiteTex();
+     gsFxOff = (unsigned)(getenv("BT3_FX_OFF") != NULL ? atoi(getenv("BT3_FX_OFF")) : Port_Setting("fx_off", 0)) & 255;
++    /* WiiU-PORT-LAB: BT4_MOVE_BLUR=0: no "Movement blur" (32), whatever is saved: the Wii U has no settings window for it */
++    if (getenv("BT4_MOVE_BLUR") != NULL && atoi(getenv("BT4_MOVE_BLUR")) == 0) {
++        gsFxOff |= 32;
++    }
+     gsGlowPercent = getenv("BT3_GLOW") != NULL ? atoi(getenv("BT3_GLOW")) : Port_Setting("glow", GLOW_DEFAULT);
+     /* (one strength for both until 2026-10-21: a saved "glow" is the glare's too until it has its own) */
+     gsGlarePercent = getenv("BT3_GLARE") != NULL ? atoi(getenv("BT3_GLARE")) : Port_Setting("glare", gsGlowPercent);
+--- a/port/src/gs/gs_draw.h
++++ b/port/src/gs/gs_draw.h
+@@ -107,6 +107,7 @@
+     float portrait[2]; /* outer screen edge and signed fade width; zero width outside portraits */
+     float blendc;
+     int scissor[4]; /* x, y, width, height, at SCALE */
++    uint32_t params; /* WiiU-PORT-LAB: 1 + the draw whose per-draw constants are this one's too; 0: its own */
+     int wall;       /* triangles of the wall at the edge of the map (gs_draw.c, Port_WallMesh): in-between pictures draw it anew */
+ } GsDraw;
+ 
+--- a/port/src/gs/gs_internal.h
++++ b/port/src/gs/gs_internal.h
+@@ -35,6 +35,7 @@
+ 
+ uint32_t Gs_PageHash(uint32_t page); /* content hash of an 8 KB page of GS memory */
+ uint32_t Gs_VramRead(uint32_t bp, uint32_t bw, uint32_t psm, uint32_t x, uint32_t y);
++int Gs_PendClut16(uint32_t block, uint32_t *out); /* 16 colours at a block from the pending upload that holds them; 0: read them */
+ int Gs_VramReadRow(uint32_t bp, uint32_t bw, uint32_t psm, uint32_t y, uint32_t tw, uint32_t *out);
+ /* The 256-byte block of GS memory that holds the pixel (x, y) of that buffer (formats 0x00, 0x13, 0x14). */
+ const uint8_t *Gs_BlockPtr(uint32_t bp, uint32_t bw, uint32_t psm, uint32_t x, uint32_t y);
+--- a/port/src/gs/gs_vu1.c
++++ b/port/src/gs/gs_vu1.c
+@@ -170,13 +170,22 @@
+    does anything else (other VIF registers, a GIF packet of its own, a program the shader versions do not serve, an
+    interpreted batch) is not recorded. */
+ static int sCcRec, sCcBad, sCcGot;
++static int sP4Batches; /* (program 4's MSCNTs since the last MSCALF) */
++extern int VuOut_Watched(void); /* gs_core.c */
++/* (a program starts: the double buffer turns) */
++static inline void vu_flip(void) {
++    vu.top = vu.tops;
++    vu.itop = vu.itops;
++    vu.tops = vu.dbf ? vu.base : vu.base + vu.ofst;
++    vu.dbf = !vu.dbf;
++}
+ int gVuPoolBase = -1;                       /* (gs_draw.c) the batch's vertices are in the ring from this vertex */
+ extern float *Port_VuPool(uint32_t *verts) __attribute__((weak));
+ extern void Port_VuPoolDirty(uint32_t first, uint32_t n) __attribute__((weak));
+ extern void Port_CopyFresh(void *dst, const void *src, uint32_t n) __attribute__((weak));
+ #define CC_EV_MAX 64
+ #define CC_HDR_MAX 5
+-typedef struct { uint8_t hdr; uint8_t pad[3]; int32_t pool; uint8_t data[CC_HDR_MAX * 16]; } CcEv;
++typedef struct { uint8_t hdr; uint8_t same; uint16_t count; int32_t pool; /* same: the header of the event before, the count apart */ uint8_t data[CC_HDR_MAX * 16]; } CcEv;
+ static CcEv sCcEv[CC_EV_MAX];
+ static int sCcN;
+ static float *sPool;
+@@ -262,6 +271,29 @@
+ void GsVu1_CcSpoil(void) { sCcBad |= sCcRec; }
+ /* (the recording ends: the events and the ring's position of the first vertex, for gs_core.c to keep; the number
+    of events, or -1 when the chain cannot be replayed) */
++static void cc_same(int n) { /* (for the runs of GsVu1_CcReplay: the vertex count is the low 15 bits of the primitive tags) */
++    int k, tag = sProgSize == 399 ? 2 : sProgSize == 127 ? 3 : 4; /* (the tag the count is taken from) */
++    for (k = 0; k < n; k++) {
++        CcEv *e = &sCcEv[k];
++        uint32_t a[CC_HDR_MAX * 4], b[CC_HDR_MAX * 4], q;
++        e->same = 0;
++        e->count = 0;
++        if (e->hdr <= tag) {
++            continue;
++        }
++        memcpy(a, e->data, sizeof a);
++        e->count = (uint16_t)(a[tag * 4] & 0x7FFF);
++        if (k == 0 || sCcEv[k - 1].hdr != e->hdr) {
++            continue;
++        }
++        memcpy(b, sCcEv[k - 1].data, sizeof b);
++        for (q = (uint32_t)tag; q < e->hdr; q++) {
++            a[q * 4] &= ~0x7FFFu;
++            b[q * 4] &= ~0x7FFFu;
++        }
++        e->same = memcmp(a, b, e->hdr * 16u) == 0;
++    }
++}
+ int GsVu1_CcEnd(void **events, uint32_t *poolFirst, uint32_t *cycle) {
+     int n = sCcN;
+     sCcRec = 0;
+@@ -273,6 +305,7 @@
+     if (*events == NULL) {
+         return -1;
+     }
++    cc_same(n);
+     memcpy(*events, sCcEv, (size_t)n * sizeof(CcEv));
+     *poolFirst = sPoolHead;  /* (the ring's count after the chain: fresh while it has not gone half way round since) */
+     *cycle = (vu.cl != sCcStartCl || vu.wl != sCcStartWl) ? (0x80000000u | vu.cl | vu.wl << 8) : 0;
+@@ -286,18 +319,53 @@
+ void GsVu1_CcFrame(void) { sPoolFrameUsed = 0; }
+ /* (the chain is replayed) */
+ void GsVu1_CcReplay(const void *events, int n, uint32_t cycle) {
++    extern int GsGpu_VuRunMode(void), GsGpu_VuRunEnd(int layers, uint32_t count), GsGpu_VuRunAdd(uint32_t v0, uint32_t count); /* gs_draw.c */
++    extern void GsGpu_VuRunBegin(void), GsGpu_VuRunCheck(int after, uint32_t v0, uint32_t count);
+     const CcEv *e = (const CcEv *)events;
+-    int k;
++    int k, open = 0, layers = sProgSize == 127 ? 2 : 1;
++    if (VU_NO_PICTURE) {
++        /* WiiU-PORT-LAB: nothing is drawn: a batch only turns the double buffer, and after two turns or more the
++           state is that of two turns before. The parity is enough (a list has ~5000 batches) */
++        for (k = n > 3 ? 2 + (n & 1) : n; k > 0; k--) {
++            vu_flip();
++        }
++        if (cycle) {
++            vu.cl = cycle & 0xFF;
++            vu.wl = (cycle >> 8) & 0xFF;
++        }
++        return;
++    }
++    int mode = !GsGpu_Enabled() || VuOut_Watched() ? 0 : GsGpu_VuRunMode();
+     for (k = 0; k < n; k++) {
+-        if (!VU_NO_PICTURE && e[k].hdr != 0) {
++        int check = 0;
++        if (e[k].hdr != 0) {
+             uint32_t *o = (uint32_t *)&vu.mem[(vu.tops & 0x3FF) * 16], w; /* (in line: memcpy is a call in this build) */
+             const uint32_t *i = (const uint32_t *)e[k].data;
+             for (w = 0; w < e[k].hdr * 4u; w++) {
+                 o[w] = i[w];
+             }
+         }
++        if (mode != 0 && open && e[k].same && e[k].count >= 3) { /* (the registers and constants of the batch before) */
++            if (mode == 2) {
++                check = 1;
++                GsGpu_VuRunCheck(0, (uint32_t)e[k].pool, e[k].count);
++            } else if (GsGpu_VuRunAdd((uint32_t)e[k].pool, e[k].count)) {
++                vu_flip();
++                sP4Batches++; /* (as call_inner2: only program 4 reads it) */
++                sHle++;
++                sStatKicks++;
++                continue;
++            }
++        }
++        if (mode != 0) {
++            GsGpu_VuRunBegin();
++        }
+         gVuPoolBase = e[k].pool;
+         GsVu1_Call(-1);
++        if (check) {
++            GsGpu_VuRunCheck(1, (uint32_t)e[k].pool, e[k].count);
++        }
++        open = mode != 0 && e[k].hdr != 0 && GsGpu_VuRunEnd(layers, e[k].count);
+     }
+     gVuPoolBase = -1;
+     if (cycle) {
+@@ -818,7 +886,6 @@
+    object header; every later MSCNT is a batch: +0 GIF tag "one A+D register" with EOP, +1 its data (the texture),
+    +2 the primitive tag (NLOOP = vertices, PRIM in the tag, registers ST, RGBAQ, XYZ2), +3 the vertices, three
+    quadwords each (position, colour as floats, texture coordinates). One batch is one strip. */
+-static int sP4Batches; /* MSCNTs since the last MSCALF */
+ 
+ static int hle_program4(void) {
+     uint64_t tag[2];
+@@ -927,15 +994,7 @@
+     if (!VU_NO_PICTURE) {
+         GsVu1_LazyFlush();
+     }
+-    vu.top = vu.tops;
+-    vu.itop = vu.itops;
+-    if (vu.dbf) {
+-        vu.tops = vu.base;
+-        vu.dbf = 0;
+-    } else {
+-        vu.tops = vu.base + vu.ofst;
+-        vu.dbf = 1;
+-    }
++    vu_flip();
+     if (VU_NO_PICTURE) {
+         /* A frame that is only being re-run (rollback, an online session's silent start-up): the program is not
+            run. A vertex program's whole output is primitives for the GS, none of which would be drawn; what a
+--- a/port/src/gs/menu_text.c
++++ b/port/src/gs/menu_text.c
+@@ -2237,8 +2237,11 @@
+     sheet = sSharedChoice ? shared_sheet(tbp, cbp) : NULL;
+     if (sheet != NULL) {
+         SharedLayout *layout = menu_text_shared_layout(sheet, cbp-sheet->cbp, width, height);
++        int iu = (int)u0, iv = (int)v0; /* WiiU-PORT-LAB: (a glyph that matches below starts at these whole texels: the others
++                                           are passed over without a float compared or their rectangle read) */
+         for (i = 0; layout != NULL && i < sheet->count; i++) {
+             SharedGlyph *g = &sheet->glyphs[i]; SharedRect *r = &layout->rects[i];
++            if ((int)(g->u & 1023) != iu || (int)(g->v & 1023) != iv) { continue; }
+             int gx = g->u & 1023, gy = g->v & 1023, w = (g->u >> 10) & 31, h = (g->v >> 10) & 31;
+             if (!r->w || fabsf(u0-(gx+0.5f)) > 0.01f || fabsf(v0-(gy+0.5f)) > 0.01f ||
+                 fabsf(u1-u0-w) > 0.01f || fabsf(v1-v0-h) > 0.01f) { continue; }
