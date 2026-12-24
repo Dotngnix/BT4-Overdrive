@@ -34,14 +34,17 @@ INSTALACION
 
 6. Pon la SD en la Wii U y abre "BT4 Overdrive" desde el menu.
 
+Guia con imagenes: https://github.com/Dotngnix/BT4-Overdrive
+
 Truco: tambien puedes arrastrar la ISO encima del instalador.
 
 
 SI YA TENIAS UNA VERSION ANTERIOR
 ---------------------------------
-No hace falta repetir todo: copia la carpeta "files" de este
-paquete sobre la raiz de la SD y acepta reemplazar. Tus partidas
-y los datos del juego no se tocan.
+No hace falta repetir todo: abre la carpeta "files" de este
+paquete, copia lo que hay ADENTRO (las carpetas "bt4" y "wiiu")
+a la raiz de la SD y acepta reemplazar. Tus partidas y los datos
+del juego no se tocan.
 
 
 LA TARJETA QUEDA ASI

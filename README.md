@@ -10,7 +10,7 @@
 
 [![Descargar](https://img.shields.io/github/v/release/Dotngnix/BT4-Overdrive?include_prereleases&label=Descargar&style=for-the-badge&color=f5a623)](../../releases)
 [![Wii U](https://img.shields.io/badge/Wii%20U-Aroma-009ac7?style=for-the-badge)](#-qué-necesitas)
-[![Windows | Linux](https://img.shields.io/badge/Instalador-Windows%20%7C%20Linux-5c6bc0?style=for-the-badge)](#-instalación-en-5-pasos)
+[![Windows | Linux](https://img.shields.io/badge/Instalador-Windows%20%7C%20Linux-5c6bc0?style=for-the-badge)](#-instalación-paso-a-paso)
 
 ☕ **[Invítame a un café](https://paypal.me/dotngnix)** si te gusta el proyecto
 
@@ -48,34 +48,58 @@ No hace falta instalar nada más: ni Python, ni 7-Zip, ni emuladores.
 
 ---
 
-## 🚀 Instalación en 5 pasos
+<a name="-instalación-en-5-pasos"></a>
 
-**1.** Descarga el ZIP de tu sistema desde **[Releases](../../releases)** y descomprímelo:
-
-| Tu PC | Descarga |
-|---|---|
-| 🪟 Windows | `BT4-Overdrive-…-windows.zip` |
-| 🐧 Linux | `BT4-Overdrive-…-linux.zip` |
-
-**2.** Conecta la **tarjeta SD** de la Wii U al PC.
-
-**3.** Abre el instalador con doble clic:
-- Windows: **`bt4ov-installer.exe`**
-- Linux: **`bt4ov-installer`**
-
-> Déjalo dentro de su carpeta: necesita la carpeta `files` que tiene al lado.
-
-**4.** Elige **tu ISO** y después **la tarjeta SD** (su carpeta principal).
-
-**5.** Espera unos minutos hasta que diga **«Listo»**. Pon la SD en la Wii U y abre
-**BT4 Overdrive** desde el menú. 🎉
+## 🚀 Instalación paso a paso
 
 > [!TIP]
-> También puedes **arrastrar la ISO** encima del instalador, o usarlo desde la terminal:
-> ```
-> bt4ov-installer  /ruta/al/juego.iso  /ruta/a/la/SD
-> ```
-> Si eliges una carpeta en vez de la SD, copia después **todo** su contenido a la raíz de la tarjeta.
+> **¿Ya tenías una versión anterior?** No repitas todo: abre la carpeta `files` del ZIP nuevo, copia lo que hay
+> **adentro** (`bt4` y `wiiu`) a la raíz de la SD y acepta reemplazar. Tus partidas y los datos del juego no se tocan.
+
+### 1. Descarga el ZIP
+
+👉 **[Abrir la página de descargas](../../releases)** y elige el de tu PC: **windows** o **linux**. Los «Source code» no sirven para jugar.
+
+<img src="docs/guia/1-descargar.png" alt="Paso 1: en Assets, descarga el ZIP que dice windows o linux" width="760">
+
+### 2. Descomprime todo el ZIP
+
+<img src="docs/guia/2-descomprimir.png" alt="Paso 2: clic derecho, Extraer todo; tienen que quedar files, LEEME.txt y bt4ov-installer.exe" width="760">
+
+### 3. Conecta la SD y abre el instalador
+
+<img src="docs/guia/3-abrir.png" alt="Paso 3: doble clic en bt4ov-installer.exe; si Windows avisa, Más información y Ejecutar de todas formas" width="760">
+
+> 🐧 En **Linux**: abre `bt4ov-installer`. Los pasos que siguen son los mismos.
+
+### 4. Elige tu ISO
+
+<img src="docs/guia/4-elegir-iso.png" alt="Paso 4: elige tu ISO B14 Rev2 LATINO y pulsa Abrir" width="760">
+
+### 5. Elige la tarjeta SD
+
+<img src="docs/guia/5-elegir-sd.png" alt="Paso 5: elige la tarjeta SD y pulsa Aceptar" width="760">
+
+### 6. Espera hasta que diga «Listo»
+
+<img src="docs/guia/6-esperar.png" alt="Paso 6: espera al mensaje Listo" width="760">
+
+### 7. Revisa la SD y a jugar 🎉
+
+<img src="docs/guia/7-jugar.png" alt="Paso 7: en la SD tienen que verse las carpetas bt4 y wiiu; abre BT4 Overdrive en la Wii U" width="760">
+
+<sub>Las ventanas pueden verse un poco distintas según tu versión de Windows.</sub>
+
+<details>
+<summary><b>⌨️ Otras formas de usar el instalador</b></summary>
+
+También puedes **arrastrar la ISO** encima del instalador, o usarlo desde la terminal:
+```
+bt4ov-installer  /ruta/al/juego.iso  /ruta/a/la/SD
+```
+Si eliges una carpeta en vez de la SD, copia después **todo** su contenido a la raíz de la tarjeta.
+
+</details>
 
 <details>
 <summary><b>📁 Cómo queda la tarjeta SD</b></summary>
